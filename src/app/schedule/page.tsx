@@ -43,7 +43,8 @@ import {
   enrichStream,
   isChannelCurrentlyLive,
   getRealtimeViewerCount,
-  formatViewerCount
+  formatViewerCount,
+  normalizeImageUrl
 } from '@/lib/stream-catalog';
 
 const CATEGORIES = ['Todos', 'Streaming', 'TV Noticias', 'TV Abierta', 'Deportes', 'Radio', 'Streamers'];
@@ -442,7 +443,7 @@ export default function SchedulePage() {
                         
                         {/* TARJETA CON LOGO DEL CANAL OBTENIDO DEL HOME */}
                         {(() => {
-                          const logoUrl = stream.thumbnailUrl || (stream as any).thumbnail || (stream as any).coverUrl || (stream as any).imageUrl || (stream as any).image || (stream as any).posterUrl;
+                          const logoUrl = normalizeImageUrl(stream.thumbnailUrl || (stream as any).thumbnail || (stream as any).coverUrl || (stream as any).imageUrl || (stream as any).image || (stream as any).posterUrl);
 
                           return (
                             <Link 
@@ -629,7 +630,7 @@ export default function SchedulePage() {
                 {/* LOGO OFICIAL DEL CANAL OBTENIDO DEL HOME */}
                 <div className="relative w-28 sm:w-32 aspect-[16/9] rounded-xl overflow-hidden bg-black/90 border border-white/20 shrink-0 shadow-lg flex items-center justify-center">
                   <Image
-                    src={activeProgram.stream.thumbnailUrl || (activeProgram.stream as any).thumbnail || (activeProgram.stream as any).coverUrl || (activeProgram.stream as any).imageUrl || 'https://inforosario.com/logostream.png'}
+                    src={normalizeImageUrl(activeProgram.stream.thumbnailUrl || (activeProgram.stream as any).thumbnail || (activeProgram.stream as any).coverUrl || (activeProgram.stream as any).imageUrl) || '/logostream.svg'}
                     alt={activeProgram.stream.streamer}
                     fill
                     className="object-contain p-1.5"

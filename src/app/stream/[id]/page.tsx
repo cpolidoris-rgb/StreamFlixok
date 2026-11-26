@@ -11,6 +11,10 @@ import {
   Info,
   CalendarDays,
   Radio,
+  Crosshair,
+  Pencil,
+  Check,
+  X,
 } from 'lucide-react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
@@ -35,8 +39,14 @@ import {
 } from 'firebase/firestore';
 import { useMiniPlayer } from '@/providers/mini-player-provider';
 import { DEFAULT_STREAMS } from '@/data/defaultStreams';
-import { enrichStream, isChannelCurrentlyLive, getRealtimeViewerCount, formatViewerCount, cleanLiveVideoId, findMasterChannel } from '@/lib/stream-catalog';
+import { enrichStream, findMasterChannel, isChannelCurrentlyLive, getRealtimeViewerCount, formatViewerCount, cleanLiveVideoId, sanitizeDiscoveredVideoId, resolveYoutubeLiveStream } from '@/lib/stream-catalog';
 import { getStudioBroadcast } from '@/lib/studio-service';
+import {
+  detectIpLocation,
+  getSavedUserLocation,
+  requestBrowserGpsLocation,
+  saveUserLocation,
+} from '@/lib/geolocation';
 
 const XIcon = (props: React.SVGProps<SVGSVGElement>) => (
   <svg {...props} xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="currentColor">
@@ -58,6 +68,9 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   const { user } = useUser();
   const firestore = useFirestore();
   const [userLocation, setUserLocation] = useState<GeoLocation | null>(null);
+  const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const [isEditingCity, setIsEditingCity] = useState(false);
+  const [cityDraft, setCityDraft] = useState('');
 
   const streamRef = useMemoFirebase(
     () => (firestore && streamId ? doc(firestore, 'streams', streamId) : null),
@@ -68,11 +81,22 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   const [studioStream, setStudioStream] = useState<Stream | null>(null);
 
   useEffect(() => {
-    if (streamId) {
-      getStudioBroadcast(streamId).then((res) => {
-        if (res) setStudioStream(res);
-      });
-    }
+    if (!streamId) return;
+    let cancelled = false;
+    const loadStudio = async (force = false) => {
+      const res = await getStudioBroadcast(streamId, { force });
+      if (!cancelled && res) {
+        setStudioStream(res);
+      }
+    };
+    loadStudio(true);
+    const inv = streamId.startsWith('studio_')
+      ? setInterval(() => loadStudio(false), 6000)
+      : null;
+    return () => {
+      cancelled = true;
+      if (inv) clearInterval(inv);
+    };
   }, [streamId]);
 
   const fallback = useMemo(() => {
@@ -98,51 +122,108 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     streamRefForUnmount.current = stream;
   }, [stream]);
 
-  // Al salir de la página completa, transferir la transmisión a la minipantalla (PiP)
+  const [discoveredLiveVideoId, setDiscoveredLiveVideoId] = useState<string | null>(null);
+  const [apiLiveState, setApiLiveState] = useState<boolean | null>(null);
+  const [isApiUnavailable, setIsApiUnavailable] = useState<boolean>(false);
+  const [hasResolvedOnce, setHasResolvedOnce] = useState<boolean>(false);
+  const [liveProgramTitle, setLiveProgramTitle] = useState<string | null>(null);
+  const [embedBlocked, setEmbedBlocked] = useState<boolean>(false);
+  const [latestVideoId, setLatestVideoId] = useState<string | null>(null);
+  const [latestTitle, setLatestTitle] = useState<string | null>(null);
+
+  const discoveredIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    discoveredIdRef.current = discoveredLiveVideoId;
+  }, [discoveredLiveVideoId]);
+
+  useEffect(() => {
+    setDiscoveredLiveVideoId(null);
+    setApiLiveState(null);
+    setIsApiUnavailable(false);
+    setHasResolvedOnce(false);
+    setLiveProgramTitle(null);
+    setEmbedBlocked(false);
+    setLatestVideoId(null);
+    setLatestTitle(null);
+  }, [streamId]);
+
   useEffect(() => {
     return () => {
       const s = streamRefForUnmount.current;
       if (s && s.id && typeof window !== 'undefined') {
         const nextPath = window.location.pathname;
         if (!nextPath.startsWith(`/stream/${s.id}`)) {
-          addMiniStream(s);
+          addMiniStream({
+            ...s,
+            liveVideoId: discoveredIdRef.current || s.liveVideoId,
+          });
         }
       }
     };
   }, [addMiniStream]);
 
-  const [discoveredLiveVideoId, setDiscoveredLiveVideoId] = useState<string | null>(null);
-  const [apiLiveState, setApiLiveState] = useState<boolean | null>(null);
-  const [isResolvingLive, setIsResolvingLive] = useState<boolean>(true);
+  const isWebRTCStream = Boolean(
+    stream.isWebRTC ||
+      (stream.platform || '').toLowerCase() === 'webrtc' ||
+      stream.broadcastType === 'studio_webrtc' ||
+      (streamId && (streamId.startsWith('studio_') || streamId.startsWith('live-')))
+  );
+  const isYoutubePlatform = !isWebRTCStream && (stream.platform || 'YouTube').toLowerCase() === 'youtube';
 
-  // Verificación y resolución en tiempo real de la transmisión en vivo activa
-  const checkLiveStream = async () => {
+  const masterChannel = useMemo(() => findMasterChannel(stream), [stream]);
+  const hasYoutubeFallback = useMemo(() => {
+    if (!isYoutubePlatform) return false;
+    const cleanFallback =
+      cleanLiveVideoId(stream.liveVideoId) || cleanLiveVideoId(masterChannel?.liveVideoId);
+    const ucCandidate = (stream.platformChannelId || masterChannel?.platformChannelId || '').trim();
+    const canUseChannelLiveEmbed = Boolean(
+      masterChannel?.supportsChannelLiveEmbed && /^UC[a-zA-Z0-9_-]{20,26}$/.test(ucCandidate)
+    );
+    return Boolean(cleanFallback || canUseChannelLiveEmbed);
+  }, [isYoutubePlatform, stream.liveVideoId, stream.platformChannelId, masterChannel]);
+
+  const checkLiveStream = async (options?: { force?: boolean; background?: boolean }) => {
     if (!stream?.id) return;
-    try {
-      setIsResolvingLive(true);
-      const platform = (stream.platform || 'YouTube').toLowerCase();
-      if (platform === 'youtube') {
-        const params = new URLSearchParams();
-        params.set('channel', stream.id);
-        if (stream.platformChannelId) params.set('channelId', stream.platformChannelId);
-        if (stream.streamUrl) params.set('streamUrl', stream.streamUrl);
+    if (!isYoutubePlatform) {
+      setHasResolvedOnce(true);
+      setApiLiveState(true);
+      setEmbedBlocked(false);
+      return;
+    }
 
-        const res = await fetch(`/api/live-stream?${params.toString()}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.isLive && data.videoId && cleanLiveVideoId(data.videoId)) {
-            setDiscoveredLiveVideoId(data.videoId);
-            setApiLiveState(true);
-          } else if (data.videoId && cleanLiveVideoId(data.videoId)) {
-            setDiscoveredLiveVideoId(data.videoId);
-            setApiLiveState(true);
+    if (!options?.background && !discoveredIdRef.current) {
+      setHasResolvedOnce(false);
+    }
+
+    try {
+      const data = await resolveYoutubeLiveStream(stream, { force: options?.force });
+      if (data) {
+        setIsApiUnavailable(Boolean(data.apiUnavailable));
+        setEmbedBlocked(Boolean(data.embedBlocked));
+        setLatestVideoId(data.latestVideoId || null);
+        setLatestTitle(data.latestTitle || null);
+        if (data.isLive) {
+          if (data.videoId) {
+            setDiscoveredLiveVideoId((prev) => (prev === data.videoId ? prev : data.videoId));
           }
+          if (data.title) setLiveProgramTitle(data.title);
+          setApiLiveState(true);
+        } else {
+          setDiscoveredLiveVideoId(null);
+          setLiveProgramTitle(null);
+          setApiLiveState(false);
         }
+      } else if (hasYoutubeFallback) {
+        setIsApiUnavailable(true);
+        setApiLiveState(true);
       }
-    } catch (e) {
-      // Ignorar errores transitorios de red para no interrumpir la transmisión actual
+    } catch {
+      if (hasYoutubeFallback) {
+        setIsApiUnavailable(true);
+        setApiLiveState(true);
+      }
     } finally {
-      setIsResolvingLive(false);
+      setHasResolvedOnce(true);
     }
   };
 
@@ -150,47 +231,59 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     if (!stream?.id) return;
     let isCancelled = false;
 
-    const runCheck = async () => {
-      if (!isCancelled) await checkLiveStream();
+    const runInitial = async () => {
+      if (!isCancelled) await checkLiveStream({ background: false });
+    };
+    const runBackground = async () => {
+      if (!isCancelled) await checkLiveStream({ background: true });
     };
 
-    runCheck();
-    const inv = setInterval(runCheck, 35000);
+    runInitial();
+    const inv = setInterval(runBackground, 30000);
     return () => {
       isCancelled = true;
       clearInterval(inv);
     };
   }, [stream?.id, stream?.platform, stream?.platformChannelId, stream?.streamUrl]);
 
-  const master = useMemo(() => findMasterChannel(stream), [stream]);
-
   const playerVideoId = useMemo(() => {
-    if (discoveredLiveVideoId && cleanLiveVideoId(discoveredLiveVideoId)) {
-      return cleanLiveVideoId(discoveredLiveVideoId);
+    if (!isYoutubePlatform) return undefined;
+    const verifiedDiscovered = sanitizeDiscoveredVideoId(discoveredLiveVideoId);
+    if (verifiedDiscovered) {
+      return verifiedDiscovered;
     }
-    if (stream.liveVideoId && cleanLiveVideoId(stream.liveVideoId)) {
+    if (apiLiveState !== false && hasResolvedOnce && stream.liveVideoId && cleanLiveVideoId(stream.liveVideoId)) {
       return cleanLiveVideoId(stream.liveVideoId);
     }
-    if (master?.liveVideoId && cleanLiveVideoId(master.liveVideoId)) {
-      return cleanLiveVideoId(master.liveVideoId);
-    }
     return undefined;
-  }, [discoveredLiveVideoId, stream.liveVideoId, master]);
+  }, [isYoutubePlatform, discoveredLiveVideoId, apiLiveState, hasResolvedOnce, stream.liveVideoId]);
+
+  const playerApiStatus: 'live' | 'offline' | 'loading' = useMemo(() => {
+    if (isWebRTCStream) {
+      return stream.situation !== 'offline' ? 'live' : 'offline';
+    }
+    if (!isYoutubePlatform) {
+      return 'live';
+    }
+    if (playerVideoId) return 'live';
+    if (!hasResolvedOnce) return 'loading';
+    if (apiLiveState === true && hasYoutubeFallback) return 'live';
+    if (apiLiveState === false) return 'offline';
+    return hasYoutubeFallback ? 'live' : 'offline';
+  }, [isWebRTCStream, stream.situation, isYoutubePlatform, playerVideoId, hasResolvedOnce, apiLiveState, hasYoutubeFallback]);
 
   const isCurrentlyLive = useMemo(() => {
-    // Si es una transmisión WebRTC del estudio en vivo
-    if (stream.isWebRTC || stream.broadcastType === 'studio_webrtc') {
+    if (isWebRTCStream) {
       return stream.situation !== 'offline';
     }
-    // Si tenemos una transmisión confirmada o video en vivo disponible:
-    if (playerVideoId || discoveredLiveVideoId || stream.liveVideoId || master?.liveVideoId) {
+    if (!isYoutubePlatform) {
       return true;
     }
-    if (apiLiveState === true) {
-      return true;
-    }
-    return isChannelCurrentlyLive(stream);
-  }, [apiLiveState, discoveredLiveVideoId, stream, master, playerVideoId]);
+    if (playerVideoId) return true;
+    if (apiLiveState === true && hasYoutubeFallback) return true;
+    if (apiLiveState === false) return false;
+    return !hasResolvedOnce ? isChannelCurrentlyLive(stream) : hasYoutubeFallback;
+  }, [isWebRTCStream, stream, isYoutubePlatform, playerVideoId, apiLiveState, hasYoutubeFallback, hasResolvedOnce]);
 
   const realViewerCount = useMemo(() => {
     return isCurrentlyLive ? getRealtimeViewerCount(stream) : 0;
@@ -227,21 +320,87 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     });
   }, [stream]);
 
-  // Detección de ubicación geográfica para métricas (una sola vez)
+  // Detección de ubicación geográfica precisa (caché/GPS si tiene permiso/IP multi-fuente)
   useEffect(() => {
-    fetch('https://ipapi.co/json/')
-      .then(res => res.json())
-      .then(data => {
-        setUserLocation({ 
-          country: data.country_name || 'Desconocido', 
-          region: data.region || 'Desconocido', 
-          city: data.city || 'Desconocido' 
-        });
-      })
-      .catch(() => {
-        setUserLocation({ country: 'Desconocido', region: 'Desconocido', city: 'Desconocido' });
-      });
+    let cancelled = false;
+    const initLocation = async () => {
+      const saved = getSavedUserLocation();
+      if (saved && !cancelled) {
+        setUserLocation(saved.location);
+        if (saved.source === 'manual' || saved.source === 'gps') {
+          return;
+        }
+      }
+
+      try {
+        if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+          const perm = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
+          if (perm.state === 'granted') {
+            const gpsLoc = await requestBrowserGpsLocation();
+            if (!cancelled) {
+              setUserLocation(gpsLoc);
+              return;
+            }
+          }
+        }
+      } catch {}
+
+      const ipLoc = await detectIpLocation();
+      if (!cancelled) {
+        if (ipLoc) {
+          saveUserLocation(ipLoc, 'ip');
+          setUserLocation(ipLoc);
+        } else if (!saved) {
+          setUserLocation({ country: 'Desconocido', region: 'Desconocido', city: 'Desconocido' });
+        }
+      }
+    };
+
+    initLocation();
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  const handleRequestPreciseLocation = async () => {
+    setIsLocatingGps(true);
+    try {
+      const gpsLoc = await requestBrowserGpsLocation();
+      setUserLocation(gpsLoc);
+      setIsEditingCity(false);
+      toast({
+        title: 'Ubicación actualizada',
+        description: `${gpsLoc.city}, ${gpsLoc.region}`,
+      });
+    } catch (err: any) {
+      toast({
+        title: 'No se pudo obtener GPS',
+        description: err?.message || 'Puedes corregir tu ciudad manualmente aquí mismo.',
+      });
+      setCityDraft(userLocation?.city && userLocation.city !== 'Desconocido' ? userLocation.city : '');
+      setIsEditingCity(true);
+    } finally {
+      setIsLocatingGps(false);
+    }
+  };
+
+  const handleSaveManualCity = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = cityDraft.trim();
+    if (!cleaned) return;
+    const nextLoc: GeoLocation = {
+      city: cleaned,
+      region: userLocation?.region && userLocation.region !== 'Desconocido' ? userLocation.region : 'Argentina',
+      country: userLocation?.country && userLocation.country !== 'Desconocido' ? userLocation.country : 'Argentina',
+    };
+    saveUserLocation(nextLoc, 'manual');
+    setUserLocation(nextLoc);
+    setIsEditingCity(false);
+    toast({
+      title: 'Ciudad guardada',
+      description: `${nextLoc.city}, ${nextLoc.region}`,
+    });
+  };
 
   useEffect(() => {
     if (!stream?.id || !firestore) return;
@@ -293,7 +452,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   
   useEffect(() => { if (typeof window !== 'undefined') setCurrentUrl(window.location.href); }, [streamId]);
 
-  if (isStreamLoading && !stream.title && !fallback.title) {
+  if (isStreamLoading && !stream.title && !fallback.title && !streamId.startsWith('studio_')) {
     return <div className="fixed inset-0 flex items-center justify-center bg-black z-50"><Loader2 className="h-12 w-12 animate-spin text-primary" /></div>;
   }
 
@@ -337,33 +496,37 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
             </div>
           </div>
 
-          <div className="flex flex-col lg:flex-row gap-8 flex-1 overflow-hidden">
-              <div className="flex-1 flex flex-col gap-6">
-                  <div className="relative w-full bg-black rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5 aspect-video max-h-[calc(100vh-280px)] lg:max-h-[calc(100vh-220px)]">
+          <div className="flex flex-col lg:flex-row items-start gap-8">
+              <div className="w-full lg:flex-1 min-w-0 flex flex-col gap-6">
+                  <div className="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5">
                       <StreamPlayer 
                         stream={stream} 
                         isLive={isCurrentlyLive} 
                         liveVideoId={playerVideoId} 
-                        apiStatus={(stream.isWebRTC || stream.broadcastType === 'studio_webrtc') ? (isCurrentlyLive ? 'live' : 'offline') : (playerVideoId ? 'live' : (isResolvingLive ? 'loading' : (isCurrentlyLive ? 'loading' : 'offline')))}
+                        apiStatus={playerApiStatus}
+                        preferChannelLiveEmbed={isApiUnavailable}
+                        embedBlocked={embedBlocked}
+                        latestVideoId={latestVideoId}
+                        latestTitle={latestTitle}
                         muted={false}
-                        onRetry={checkLiveStream}
+                        onRetry={() => checkLiveStream({ force: true })}
                       />
                   </div>
-                  <div className="space-y-2 shrink-0">
-                      <h1 className="text-2xl md:text-4xl font-black font-headline text-white uppercase tracking-tighter italic truncate">
-                          {stream.title}
+                  <div className="space-y-2 min-w-0">
+                      <h1 className="text-2xl md:text-4xl font-black font-headline text-white uppercase tracking-tighter italic line-clamp-2 break-words">
+                          {liveProgramTitle || stream.title}
                       </h1>
-                      <div className="flex wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-3">
                           <p className="font-black text-lg md:text-xl text-primary uppercase tracking-tighter italic">{stream.streamer}</p>
                           <Badge variant="secondary" className="bg-white/10 text-[10px] uppercase font-black px-3 py-0.5">{stream.category}</Badge>
                       </div>
                   </div>
               </div>
 
-              <aside className="w-full lg:w-[450px] lg:max-h-[calc(100vh-200px)] overflow-y-auto no-scrollbar lg:pr-2">
-                  <div className="flex flex-col gap-6 pb-20">
+              <aside className="w-full lg:w-[390px] xl:w-[420px] shrink-0">
+                  <div className="flex flex-col gap-6 pb-8">
                       <div className="p-6 rounded-2xl bg-black/40 border border-white/10 backdrop-blur-3xl shadow-2xl">
-                          <div className="flex items-center justify-between mb-4">
+                          <div className="flex items-center justify-between mb-4 gap-2">
                               <h3 className="text-[10px] font-black uppercase tracking-[0.3em] text-purple-500 flex items-center gap-2">
                                   <Info className="h-4 w-4" /> Información
                               </h3>
@@ -386,9 +549,70 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
                       <div className="p-6 rounded-2xl bg-black/60 border border-white/10 backdrop-blur-3xl space-y-6">
                           <div className="space-y-4">
-                              <div className="flex items-center gap-4 text-purple-400">
-                                  <div className="p-2 rounded-full bg-purple-500/10 border border-purple-500/20"><MapPin className="h-5 w-5" /></div>
-                                  <div className="flex flex-col"><span className="text-[10px] font-black uppercase opacity-40">Ubicación</span><span className="text-sm font-black text-white">{userLocation ? `${userLocation.city}, ${userLocation.region}` : 'Detectando...'}</span></div>
+                              <div className="flex items-start gap-4 text-purple-400">
+                                  <div className="p-2 rounded-full bg-purple-500/10 border border-purple-500/20 shrink-0"><MapPin className="h-5 w-5" /></div>
+                                  <div className="flex flex-col flex-1 min-w-0 gap-1.5">
+                                      <span className="text-[10px] font-black uppercase opacity-40">Ubicación</span>
+                                      {isEditingCity ? (
+                                        <form onSubmit={handleSaveManualCity} className="flex items-center gap-1.5">
+                                          <input
+                                            type="text"
+                                            value={cityDraft}
+                                            onChange={(e) => setCityDraft(e.target.value)}
+                                            placeholder="Tu ciudad (ej. Rosario)"
+                                            autoFocus
+                                            className="w-full min-w-0 bg-white/10 border border-white/20 rounded-md px-2.5 py-1 text-xs font-semibold text-white placeholder:text-zinc-500 focus:outline-none focus:border-purple-400"
+                                          />
+                                          <button
+                                            type="submit"
+                                            aria-label="Guardar ciudad"
+                                            className="p-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shrink-0"
+                                          >
+                                            <Check className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            aria-label="Cancelar edición"
+                                            onClick={() => setIsEditingCity(false)}
+                                            className="p-1.5 rounded-md bg-white/10 hover:bg-white/20 text-zinc-300 shrink-0"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </button>
+                                        </form>
+                                      ) : (
+                                        <>
+                                          <span className="text-sm font-black text-white truncate">
+                                            {userLocation ? `${userLocation.city}, ${userLocation.region}` : 'Detectando...'}
+                                          </span>
+                                          <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
+                                            <button
+                                              type="button"
+                                              onClick={handleRequestPreciseLocation}
+                                              disabled={isLocatingGps}
+                                              className="inline-flex items-center gap-1 text-purple-300 hover:text-white transition-colors disabled:opacity-50"
+                                            >
+                                              {isLocatingGps ? (
+                                                <Loader2 className="h-3 w-3 animate-spin" />
+                                              ) : (
+                                                <Crosshair className="h-3 w-3" />
+                                              )}
+                                              <span>Precisar con GPS</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setCityDraft(userLocation?.city && userLocation.city !== 'Desconocido' ? userLocation.city : '');
+                                                setIsEditingCity(true);
+                                              }}
+                                              className="inline-flex items-center gap-1 text-zinc-400 hover:text-white transition-colors"
+                                            >
+                                              <Pencil className="h-3 w-3" />
+                                              <span>Corregir ciudad</span>
+                                            </button>
+                                          </div>
+                                        </>
+                                      )}
+                                  </div>
                               </div>
                               <div className="flex items-center gap-4 text-purple-400">
                                   <div className="p-2 rounded-full bg-purple-500/10 border border-purple-500/20"><CalendarDays className="h-5 w-5" /></div>

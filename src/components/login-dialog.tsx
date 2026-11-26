@@ -32,7 +32,7 @@ import {
 import { setDoc, doc, serverTimestamp } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
 import { Loader2 } from 'lucide-react';
-import Image from 'next/image';
+import StreamFlixLogo from './streamflix-logo';
 
 const formSchema = z.object({
   username: z.string().optional(),
@@ -41,11 +41,6 @@ const formSchema = z.object({
     .string()
     .min(6, { message: 'La contraseña debe tener al menos 6 caracteres.' }),
 });
-
-/**
- * Filtro de color Rojo Intenso para logos negros
- */
-const RED_FILTER = { filter: 'invert(11%) sepia(100%) saturate(6449%) hue-rotate(360deg) brightness(103%) contrast(115%)' };
 
 type AuthMode = 'login' | 'signup';
 
@@ -145,19 +140,14 @@ export default function LoginDialog() {
       if (!val) setMode('login'); 
     }}>
       <DialogTrigger asChild>
-        <Button className="font-black h-9 text-sm">Ingresar</Button>
+        <Button className="h-9 px-4 text-xs font-semibold rounded-lg bg-[#e50914] hover:bg-[#c80812] text-white whitespace-nowrap shrink-0">
+          Ingresar
+        </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-md border-primary/20 bg-background/95 backdrop-blur-xl">
         <DialogHeader>
           <div className="flex justify-center items-center mb-4">
-            <Image
-              src="https://inforosario.com/logostream.png"
-              alt="StreamFLIX Logo"
-              width={800}
-              height={208}
-              style={RED_FILTER}
-              className="w-[200px] h-auto mx-auto"
-            />
+            <StreamFlixLogo className="w-[200px] h-auto mx-auto" />
           </div>
           <DialogTitle className="text-2xl font-black font-headline text-center uppercase tracking-tighter">
             {mode === 'login' ? 'Ingresar' : 'Crear Cuenta'}

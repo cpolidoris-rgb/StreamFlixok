@@ -3,7 +3,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Stream } from '@/lib/data';
 import { RTC_CONFIG } from '@/lib/webrtc-config';
+import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import {
+  getStudioBroadcast,
   sendViewerOffer,
   pollViewerAnswer,
   sendCandidate,
@@ -18,7 +20,6 @@ import {
   Loader2,
   AlertCircle,
   Wifi,
-  Sparkles,
 } from 'lucide-react';
 
 interface WebRTCPlayerProps {
@@ -27,150 +28,449 @@ interface WebRTCPlayerProps {
   muted?: boolean;
 }
 
-export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTCPlayerProps) {
+export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const viewerPeerRef = useRef<Peer | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const activeEngineRef = useRef<'none' | 'peerjs' | 'direct'>('none');
+  const streamStartedRef = useRef(false);
 
   const [connectionState, setConnectionState] = useState<
     'connecting' | 'connected' | 'waiting_host' | 'failed' | 'ended'
   >('connecting');
-  const [isAudioMuted, setIsAudioMuted] = useState(muted);
-  const [needsUserGesture, setNeedsUserGesture] = useState(false);
+  const [isAudioMuted, setIsAudioMuted] = useState<boolean>(muted);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamStarted, setStreamStarted] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  const markStreamConnected = (source: 'peerjs' | 'direct') => {
+    if (activeEngineRef.current === 'none') {
+      activeEngineRef.current = source;
+    }
+    streamStartedRef.current = true;
+    setStreamStarted(true);
+    setConnectionState('connected');
+  };
+
+  const attachRemoteMediaStream = async (
+    remoteStream: MediaStream,
+    source: 'peerjs' | 'direct'
+  ) => {
+    if (activeEngineRef.current !== 'none' && activeEngineRef.current !== source) {
+      return;
+    }
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    if (videoEl.srcObject !== remoteStream) {
+      videoEl.srcObject = remoteStream;
+    }
+
+    // Try desired mute state first; if browser blocks unmuted autoplay, fallback cleanly to muted + banner
+    const desiredMuted = muted;
+    videoEl.muted = desiredMuted;
+    setIsAudioMuted(desiredMuted);
+
+    try {
+      await videoEl.play();
+      activeEngineRef.current = source;
+      if (videoEl.readyState >= 2 || source === 'peerjs') {
+        markStreamConnected(source);
+      }
+    } catch {
+      try {
+        videoEl.muted = true;
+        setIsAudioMuted(true);
+        await videoEl.play();
+        activeEngineRef.current = source;
+        if (videoEl.readyState >= 2 || source === 'peerjs') {
+          markStreamConnected(source);
+        }
+      } catch {}
+    }
+  };
 
   useEffect(() => {
     if (!streamId) return;
 
     let isCancelled = false;
+    activeEngineRef.current = 'none';
+    streamStartedRef.current = false;
+    setStreamStarted(false);
+    setConnectionState('connecting');
+
     let pollInterval: any = null;
     let candInterval: any = null;
+    let discoveryInterval: any = null;
+    let waitTimeout: any = null;
+    let bc: BroadcastChannel | null = null;
+
     const viewerId = 'viewer_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+    const cleanId = streamId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fallbackRoomPeerId = `sf_room_${cleanId}`;
 
-    const initViewer = async () => {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
       try {
-        setConnectionState('connecting');
+        bc = new BroadcastChannel(`streamflix_studio_${streamId}`);
+      } catch {}
+    }
 
+    // --- ENGINE 1: PEERJS CLOUD VIEWER (bridges ais-dev <-> ais-pre & different networks) ---
+    let peerJsStarted = false;
+    let activeMediaCall: MediaConnection | null = null;
+    let activeDataConn: DataConnection | null = null;
+    let dialedTargets = new Set<string>();
+    let fallbackTimer: any = null;
+
+    const dialPeerTarget = (peer: Peer, targetId: string) => {
+      if (isCancelled || !targetId || dialedTargets.has(targetId) || activeEngineRef.current === 'direct') {
+        return;
+      }
+      dialedTargets.add(targetId);
+
+      try {
+        const conn = peer.connect(targetId, { reliable: true });
+        activeDataConn = conn;
+
+        conn.on('open', () => {
+          if (isCancelled) {
+            conn.close();
+            return;
+          }
+          try {
+            conn.send({ type: 'watch_request', viewerId });
+          } catch {}
+        });
+
+        conn.on('error', () => {
+          dialedTargets.delete(targetId);
+        });
+      } catch {}
+    };
+
+    const startPeerJsEngine = (initialHostPeerId?: string, initialRoomPeerId?: string) => {
+      if (peerJsStarted || isCancelled) return;
+      peerJsStarted = true;
+
+      try {
+        const peer = new Peer({ config: RTC_CONFIG, debug: 0 });
+        viewerPeerRef.current = peer;
+
+        peer.on('call', (incomingCall) => {
+          if (isCancelled || activeEngineRef.current === 'direct') {
+            incomingCall.close();
+            return;
+          }
+
+          activeMediaCall = incomingCall;
+          try {
+            incomingCall.answer();
+          } catch {}
+
+          incomingCall.on('stream', (remoteStream) => {
+            if (isCancelled) return;
+            attachRemoteMediaStream(remoteStream, 'peerjs');
+          });
+
+          incomingCall.on('close', () => {
+            if (!isCancelled && activeEngineRef.current === 'peerjs') {
+              activeEngineRef.current = 'none';
+              streamStartedRef.current = false;
+              setStreamStarted(false);
+              setConnectionState('waiting_host');
+            }
+          });
+
+          incomingCall.on('error', () => {
+            if (!isCancelled && activeEngineRef.current === 'peerjs') {
+              activeEngineRef.current = 'none';
+              setConnectionState('waiting_host');
+            }
+          });
+        });
+
+        peer.on('open', () => {
+          if (isCancelled) return;
+          const primaryTarget = initialHostPeerId || initialRoomPeerId || fallbackRoomPeerId;
+          dialPeerTarget(peer, primaryTarget);
+
+          const secondaryTarget = initialRoomPeerId || fallbackRoomPeerId;
+          if (primaryTarget !== secondaryTarget) {
+            fallbackTimer = setTimeout(() => {
+              if (!isCancelled && !streamStartedRef.current && activeEngineRef.current === 'none') {
+                dialPeerTarget(peer, secondaryTarget);
+              }
+            }, 2500);
+          }
+        });
+
+        peer.on('error', (err: any) => {
+          if (isCancelled) return;
+          // If hostPeerId wasn't reachable yet, try room alias if not yet tried
+          if (err?.type === 'peer-unavailable' && !streamStartedRef.current) {
+            dialPeerTarget(peer, fallbackRoomPeerId);
+          }
+        });
+      } catch {}
+    };
+
+    // --- ENGINE 2: DIRECT WEBRTC + BROADCASTCHANNEL + SAME-ORIGIN HTTP ---
+    const directRemoteStream = new MediaStream();
+
+    const initDirectEngine = async () => {
+      try {
         const pc = new RTCPeerConnection(RTC_CONFIG);
         pcRef.current = pc;
 
-        // Add receive-only transceivers for audio and video
         pc.addTransceiver('video', { direction: 'recvonly' });
         pc.addTransceiver('audio', { direction: 'recvonly' });
 
-        // Remote stream incoming
         pc.ontrack = (event) => {
-          if (videoRef.current && event.streams[0]) {
-            videoRef.current.srcObject = event.streams[0];
-            setStreamStarted(true);
-            setConnectionState('connected');
+          if (isCancelled || activeEngineRef.current === 'peerjs') return;
+          if (!directRemoteStream.getTracks().some((t) => t.id === event.track.id)) {
+            directRemoteStream.addTrack(event.track);
+          }
+          attachRemoteMediaStream(directRemoteStream, 'direct');
+        };
 
-            // Attempt to play with sound
-            videoRef.current
-              .play()
-              .then(() => {
-                setNeedsUserGesture(false);
-              })
-              .catch(() => {
-                // Browser blocked autoplay with audio, mute temporarily and request click
-                if (videoRef.current) {
-                  videoRef.current.muted = true;
-                  setIsAudioMuted(true);
-                  videoRef.current.play().catch(() => {});
-                  setNeedsUserGesture(true);
-                }
-              });
+        pc.oniceconnectionstatechange = () => {
+          if (isCancelled || activeEngineRef.current === 'peerjs') return;
+          const iceState = pc.iceConnectionState;
+          if (iceState === 'connected' || iceState === 'completed') {
+            if (directRemoteStream.getTracks().length > 0) {
+              markStreamConnected('direct');
+            }
+          } else if (iceState === 'failed') {
+            if (activeEngineRef.current === 'direct') {
+              activeEngineRef.current = 'none';
+              setConnectionState('waiting_host');
+            }
           }
         };
 
-        // Connection state monitoring
         pc.onconnectionstatechange = () => {
-          if (isCancelled) return;
+          if (isCancelled || activeEngineRef.current === 'peerjs') return;
           const state = pc.connectionState;
           if (state === 'connected') {
-            setConnectionState('connected');
+            if (directRemoteStream.getTracks().length > 0) {
+              markStreamConnected('direct');
+            }
           } else if (state === 'disconnected' || state === 'failed') {
-            setConnectionState('waiting_host');
+            if (activeEngineRef.current === 'direct') {
+              activeEngineRef.current = 'none';
+              setConnectionState('waiting_host');
+            }
           } else if (state === 'closed') {
-            setConnectionState('ended');
+            if (activeEngineRef.current === 'direct') {
+              setConnectionState('ended');
+            }
           }
         };
 
-        // ICE candidate collection from viewer
+        // Queue local ICE candidates until sendViewerOffer confirms so server never drops early candidates
+        const queuedViewerCandidates: RTCIceCandidateInit[] = [];
+        let offerSent = false;
+
         pc.onicecandidate = (event) => {
           if (event.candidate && !isCancelled) {
-            sendCandidate(streamId, viewerId, 'viewer', event.candidate.toJSON());
+            const candJson = event.candidate.toJSON();
+            try {
+              bc?.postMessage({
+                type: 'viewer_candidate',
+                viewerId,
+                candidate: candJson,
+              });
+            } catch {}
+            if (offerSent) {
+              sendCandidate(streamId, viewerId, 'viewer', candJson);
+            } else {
+              queuedViewerCandidates.push(candJson);
+            }
           }
         };
 
-        // Create offer
-        const offer = await pc.createOffer({
-          offerToReceiveAudio: true,
-          offerToReceiveVideo: true,
-        });
+        const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
         if (isCancelled) return;
 
-        // Send offer to server signaling
-        await sendViewerOffer(streamId, viewerId, {
+        // Brief yield so initial host/srflx ICE candidates bundle directly with the offer
+        await new Promise((r) => setTimeout(r, 120));
+        if (isCancelled) return;
+
+        const offerPayload = {
           type: offer.type,
           sdp: offer.sdp,
-        });
+        };
 
-        // Poll for host's answer
+        try {
+          bc?.postMessage({
+            type: 'viewer_offer',
+            viewerId,
+            offer: offerPayload,
+          });
+        } catch {}
+
+        const initialCandidates = queuedViewerCandidates.splice(0, queuedViewerCandidates.length);
+        offerSent = true;
+        await sendViewerOffer(streamId, viewerId, offerPayload, undefined, initialCandidates);
+
+        // Flush any candidates gathered while sendViewerOffer was in flight
+        while (queuedViewerCandidates.length > 0) {
+          const c = queuedViewerCandidates.shift();
+          if (c) sendCandidate(streamId, viewerId, 'viewer', c);
+        }
+
+        const pendingHostCandidates: any[] = [];
+        const addedHostCandidates = new Set<string>();
+
+        const drainPendingCandidates = async () => {
+          while (pendingHostCandidates.length > 0) {
+            const cand = pendingHostCandidates.shift();
+            if (cand) {
+              const key = JSON.stringify(cand);
+              if (!addedHostCandidates.has(key)) {
+                addedHostCandidates.add(key);
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                } catch {}
+              }
+            }
+          }
+        };
+
+        const applyHostAnswer = async (answer: RTCSessionDescriptionInit) => {
+          if (pc.signalingState === 'stable') return;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(answer));
+            if (pollInterval) clearInterval(pollInterval);
+            await drainPendingCandidates();
+          } catch (err) {
+            console.warn('Error setting host answer in viewer:', err);
+          }
+        };
+
+        const applyHostCandidate = async (cand: any) => {
+          const key = JSON.stringify(cand);
+          if (addedHostCandidates.has(key)) return;
+          if (pc.remoteDescription) {
+            addedHostCandidates.add(key);
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {}
+          } else {
+            pendingHostCandidates.push(cand);
+          }
+        };
+
+        if (bc) {
+          bc.onmessage = (event) => {
+            if (isCancelled || !event.data) return;
+            const { type, viewerId: targetViewerId, answer, candidate } = event.data;
+            if (targetViewerId !== viewerId) return;
+
+            if (type === 'host_answer' && answer) {
+              applyHostAnswer(answer);
+            } else if (type === 'host_candidate' && candidate) {
+              applyHostCandidate(candidate);
+            }
+          };
+        }
+
         pollInterval = setInterval(async () => {
           if (isCancelled || (pc.signalingState as string) === 'stable') return;
           const answer = await pollViewerAnswer(streamId, viewerId);
-          if (answer && (pc.signalingState as string) !== 'stable') {
-            try {
-              await pc.setRemoteDescription(new RTCSessionDescription(answer));
-              clearInterval(pollInterval);
-            } catch (err) {
-              console.warn('Error setting host answer in viewer:', err);
-            }
+          if (answer) {
+            await applyHostAnswer(answer);
           }
-        }, 500);
+        }, 350);
 
-        // Poll for host's ICE candidates
         candInterval = setInterval(async () => {
           if (isCancelled || pc.connectionState === 'closed') return;
           const hostCandidates = await getCandidates(streamId, viewerId, 'viewer');
           for (const cand of hostCandidates) {
-            try {
-              if (pc.remoteDescription) {
-                await pc.addIceCandidate(new RTCIceCandidate(cand));
-              }
-            } catch (e) {}
+            await applyHostCandidate(cand);
           }
-        }, 500);
-
-        // Timeout fallback if host is not active
-        setTimeout(() => {
-          if (!isCancelled && pc.connectionState !== 'connected' && !streamStarted) {
-            setConnectionState((prev) => (prev === 'connecting' ? 'waiting_host' : prev));
-          }
-        }, 12000);
+        }, 350);
       } catch (err) {
-        console.error('WebRTC viewer initialization failed:', err);
-        if (!isCancelled) setConnectionState('failed');
+        console.error('Direct WebRTC viewer init failed:', err);
       }
     };
 
-    initViewer();
+    // Start PeerJS using known or freshly discovered hostPeerId, and launch Direct WebRTC in parallel
+    const bootstrapConnections = async () => {
+      let knownHostPeerId = stream.hostPeerId;
+      let knownRoomPeerId = stream.roomPeerId || fallbackRoomPeerId;
+
+      if (!knownHostPeerId) {
+        try {
+          const latest = await getStudioBroadcast(streamId, { force: true });
+          if (latest?.hostPeerId) knownHostPeerId = latest.hostPeerId;
+          if (latest?.roomPeerId) knownRoomPeerId = latest.roomPeerId;
+        } catch {}
+      }
+
+      if (isCancelled) return;
+      startPeerJsEngine(knownHostPeerId, knownRoomPeerId);
+      initDirectEngine();
+
+      // Poll discovery while waiting so if broadcaster goes live later or restarts, we dial the new hostPeerId automatically
+      discoveryInterval = setInterval(async () => {
+        if (isCancelled || streamStartedRef.current) return;
+        const latest = await getStudioBroadcast(streamId, { force: true });
+        if (isCancelled || streamStartedRef.current) return;
+        const peer = viewerPeerRef.current;
+        if (peer && peer.open && latest?.hostPeerId && !dialedTargets.has(latest.hostPeerId)) {
+          dialPeerTarget(peer, latest.hostPeerId);
+        }
+      }, 4000);
+    };
+
+    bootstrapConnections();
+
+    waitTimeout = setTimeout(() => {
+      if (!isCancelled && !streamStartedRef.current) {
+        setConnectionState((prev) => (prev === 'connecting' ? 'waiting_host' : prev));
+      }
+    }, 10000);
 
     return () => {
       isCancelled = true;
       if (pollInterval) clearInterval(pollInterval);
       if (candInterval) clearInterval(candInterval);
+      if (discoveryInterval) clearInterval(discoveryInterval);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (waitTimeout) clearTimeout(waitTimeout);
+      if (bc) {
+        try { bc.close(); } catch {}
+      }
+      if (activeMediaCall) {
+        try { activeMediaCall.close(); } catch {}
+      }
+      if (activeDataConn) {
+        try { activeDataConn.close(); } catch {}
+      }
+      if (viewerPeerRef.current) {
+        try { viewerPeerRef.current.destroy(); } catch {}
+        viewerPeerRef.current = null;
+      }
       if (pcRef.current) {
-        pcRef.current.close();
+        try { pcRef.current.close(); } catch {}
         pcRef.current = null;
       }
       disconnectViewer(streamId, viewerId);
     };
-  }, [streamId]);
+  }, [streamId, retryNonce]);
+
+  // Automatic background reconnect every 6s when waiting for host to go live
+  useEffect(() => {
+    if (connectionState !== 'waiting_host' || streamStarted) return;
+    const autoRetry = setInterval(() => {
+      setRetryNonce((n) => n + 1);
+    }, 6000);
+    return () => clearInterval(autoRetry);
+  }, [connectionState, streamStarted]);
 
   // Handle Unmute
   const toggleMute = () => {
@@ -178,7 +478,9 @@ export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTC
     const nextMuted = !videoRef.current.muted;
     videoRef.current.muted = nextMuted;
     setIsAudioMuted(nextMuted);
-    setNeedsUserGesture(false);
+    if (!nextMuted) {
+      videoRef.current.play().catch(() => {});
+    }
   };
 
   // Fullscreen
@@ -198,16 +500,38 @@ export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTC
       ref={containerRef}
       className="relative w-full h-full bg-black flex items-center justify-center overflow-hidden group select-none"
     >
+      {/* Snapshot / Poster Background while stream connects */}
+      {!streamStarted && stream.thumbnailUrl && (
+        <div
+          className="absolute inset-0 bg-cover bg-center opacity-75 filter blur-xs transition-opacity duration-700 z-10"
+          style={{ backgroundImage: `url(${stream.thumbnailUrl})` }}
+        />
+      )}
+
       {/* Video Element */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        className="w-full h-full object-contain bg-black"
+        muted={isAudioMuted}
+        onLoadedData={() => {
+          if (videoRef.current) {
+            videoRef.current.play().catch(() => {});
+            if (activeEngineRef.current !== 'none' && videoRef.current.readyState >= 2) {
+              markStreamConnected(activeEngineRef.current);
+            }
+          }
+        }}
+        onPlaying={() => {
+          if (activeEngineRef.current !== 'none') {
+            markStreamConnected(activeEngineRef.current);
+          }
+        }}
+        className="w-full h-full object-contain bg-black relative z-20"
       />
 
       {/* OVERLAY: CARGANDO / CONECTANDO */}
-      {connectionState === 'connecting' && (
+      {connectionState === 'connecting' && !streamStarted && (
         <div className="absolute inset-0 bg-zinc-950/90 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center z-30">
           <div className="p-4 rounded-full bg-primary/20 border border-primary/40 text-primary mb-4 animate-pulse">
             <Radio className="w-8 h-8" />
@@ -234,32 +558,34 @@ export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTC
             Esperando señal del Host
           </h3>
           <p className="text-zinc-400 text-xs max-w-sm mb-4">
-            El canal está registrado pero el emisor aún no ha encendido su cámara o la transmisión se encuentra pausada.
+            Asegúrate de que la transmisión siga iniciada en la PC emisora. Reconectando automáticamente...
           </p>
           <button
-            onClick={() => window.location.reload()}
-            className="px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white font-black text-xs uppercase tracking-wider transition-all"
+            type="button"
+            onClick={() => setRetryNonce((n) => n + 1)}
+            className="px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
           >
             Reintentar Conexión
           </button>
         </div>
       )}
 
-      {/* BANNER DE ACTIVAR AUDIO POR POLÍTICA DE AUTOPLAY */}
-      {needsUserGesture && connectionState === 'connected' && (
-        <div className="absolute top-6 left-1/2 -translate-x-1/2 z-40">
+      {/* BANNER / BOTÓN PARA ACTIVAR AUDIO EN VIVO */}
+      {isAudioMuted && streamStarted && (
+        <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-40 pointer-events-auto">
           <button
-            onClick={() => {
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               if (videoRef.current) {
                 videoRef.current.muted = false;
                 videoRef.current.play().catch(() => {});
                 setIsAudioMuted(false);
-                setNeedsUserGesture(false);
               }
             }}
-            className="px-5 py-2.5 rounded-full bg-primary text-white font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-[0_0_30px_rgba(255,0,0,0.7)] hover:scale-105 active:scale-95 transition-all animate-bounce cursor-pointer border border-white/20"
+            className="px-6 py-3 rounded-full bg-red-600 hover:bg-red-500 text-white font-black text-xs uppercase tracking-widest flex items-center gap-2.5 shadow-[0_0_35px_rgba(255,0,0,0.8)] hover:scale-105 active:scale-95 transition-all cursor-pointer border border-white/30 animate-bounce"
           >
-            <Volume2 className="w-4 h-4" /> Clic para activar audio en vivo
+            <Volume2 className="w-4 h-4" /> Activar Audio en Vivo
           </button>
         </div>
       )}
@@ -284,6 +610,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTC
       <div className="absolute bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-black via-black/60 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 z-20 flex items-center justify-between pointer-events-auto">
         <div className="flex items-center gap-3">
           <button
+            type="button"
             onClick={toggleMute}
             className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all cursor-pointer"
             title={isAudioMuted ? 'Activar Sonido' : 'Silenciar'}
@@ -297,6 +624,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = false }: WebRTC
 
         <div className="flex items-center gap-3">
           <button
+            type="button"
             onClick={toggleFullscreen}
             className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all cursor-pointer"
             title="Pantalla Completa"

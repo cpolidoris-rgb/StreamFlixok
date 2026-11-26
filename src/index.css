@@ -26,7 +26,7 @@
   body {
     background-color: #000000;
     color: #f4f4f5;
-    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
 }
 
@@ -109,3 +109,49 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes streamflix-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes streamflix-marquee-reverse {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.streamflix-marquee-track {
+  animation: streamflix-marquee var(--marquee-duration, 38s) linear infinite;
+  will-change: transform;
+}
+
+.streamflix-marquee-track-reverse {
+  animation: streamflix-marquee-reverse var(--marquee-ticker-duration, 44s) linear infinite;
+  will-change: transform;
+}
+
+.streamflix-marquee-wrapper:hover .streamflix-marquee-track,
+.streamflix-marquee-wrapper:focus-within .streamflix-marquee-track,
+.streamflix-marquee-wrapper:hover .streamflix-marquee-track-reverse,
+.streamflix-marquee-wrapper:focus-within .streamflix-marquee-track-reverse,
+.streamflix-marquee-paused .streamflix-marquee-track,
+.streamflix-marquee-paused .streamflix-marquee-track-reverse {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streamflix-marquee-track,
+  .streamflix-marquee-track-reverse {
+    animation: none;
+    transform: none;
+  }
+}
+

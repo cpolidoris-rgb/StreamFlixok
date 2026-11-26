@@ -19,17 +19,37 @@ const MiniPlayerContext = createContext<MiniPlayerContextType>({
   closeMiniStream: () => {},
 });
 
+import { cleanLiveVideoId, findMasterChannel, resolveYoutubeLiveStream } from '@/lib/stream-catalog';
+
 export function MiniPlayerProvider({ children }: { children: React.ReactNode }) {
   const [activeStream, setActiveStream] = useState<Stream | null>(null);
+  const [resolvedVideoId, setResolvedVideoId] = useState<string | undefined>(undefined);
+  const [miniApiStatus, setMiniApiStatus] = useState<'live' | 'offline' | 'loading'>('live');
+  const [preferChannelEmbed, setPreferChannelEmbed] = useState(false);
+  const [embedBlocked, setEmbedBlocked] = useState(false);
+  const [latestVideoId, setLatestVideoId] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const pathname = usePathname();
 
   const addMiniStream = useCallback((stream: Stream) => {
     setActiveStream(stream);
+    setEmbedBlocked(false);
+    setLatestVideoId(null);
+    const master = findMasterChannel(stream);
+    const cleanExisting =
+      cleanLiveVideoId(stream.liveVideoId) || cleanLiveVideoId(master?.liveVideoId);
+    setResolvedVideoId(cleanExisting || undefined);
+    const isYt = !stream.isWebRTC && (stream.platform || 'YouTube').toLowerCase() === 'youtube';
+    const hasFallback = Boolean(cleanExisting || master?.supportsChannelLiveEmbed);
+    setMiniApiStatus(isYt && !hasFallback ? 'loading' : 'live');
   }, []);
 
   const closeMiniStream = useCallback(() => {
     setActiveStream(null);
+    setResolvedVideoId(undefined);
+    setPreferChannelEmbed(false);
+    setEmbedBlocked(false);
+    setLatestVideoId(null);
   }, []);
 
   // Si estamos en la página del canal activo, no debemos mostrar el mini reproductor
@@ -40,8 +60,51 @@ export function MiniPlayerProvider({ children }: { children: React.ReactNode }) 
   useEffect(() => {
     if (isViewingSameStream) {
       setActiveStream(null);
+      setResolvedVideoId(undefined);
+      setPreferChannelEmbed(false);
+      setEmbedBlocked(false);
+      setLatestVideoId(null);
     }
   }, [isViewingSameStream]);
+
+  useEffect(() => {
+    if (!activeStream || isViewingSameStream) return;
+    const isYt = !activeStream.isWebRTC && (activeStream.platform || 'YouTube').toLowerCase() === 'youtube';
+    if (!isYt) {
+      setMiniApiStatus('live');
+      setEmbedBlocked(false);
+      return;
+    }
+    let cancelled = false;
+    const master = findMasterChannel(activeStream);
+    const hasFallback = Boolean(
+      cleanLiveVideoId(activeStream.liveVideoId) ||
+        cleanLiveVideoId(master?.liveVideoId) ||
+        master?.supportsChannelLiveEmbed
+    );
+    resolveYoutubeLiveStream(activeStream).then((res) => {
+      if (cancelled) return;
+      if (res?.isLive) {
+        setPreferChannelEmbed(Boolean(res.apiUnavailable));
+        setEmbedBlocked(Boolean(res.embedBlocked));
+        setLatestVideoId(res.latestVideoId || null);
+        if (res.videoId) setResolvedVideoId(res.videoId);
+        setMiniApiStatus('live');
+      } else if (res && !res.isLive) {
+        setResolvedVideoId(undefined);
+        setEmbedBlocked(false);
+        setLatestVideoId(res.latestVideoId || null);
+        setMiniApiStatus('offline');
+      } else {
+        setPreferChannelEmbed(hasFallback);
+        setEmbedBlocked(false);
+        setMiniApiStatus(hasFallback ? 'live' : 'offline');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStream, isViewingSameStream]);
 
   return (
     <MiniPlayerContext.Provider value={{ activeStream, addMiniStream, closeMiniStream }}>
@@ -51,10 +114,10 @@ export function MiniPlayerProvider({ children }: { children: React.ReactNode }) 
           {/* Header del Mini Reproductor */}
           <div className="flex items-center justify-between px-2 pb-2">
             <div className="flex items-center gap-2 min-w-0 pr-2">
-              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-600/90 text-white font-black text-[9px] uppercase tracking-widest animate-pulse shrink-0">
+              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e50914] text-white font-bold text-[10px] uppercase tracking-wider shrink-0">
                 <Radio className="w-2.5 h-2.5" /> VIVO
               </span>
-              <span className="text-xs font-black uppercase tracking-wider text-white truncate">
+              <span className="text-xs font-bold uppercase tracking-wider text-white truncate">
                 {activeStream.streamer || activeStream.title}
               </span>
             </div>
@@ -91,12 +154,15 @@ export function MiniPlayerProvider({ children }: { children: React.ReactNode }) 
             </div>
           </div>
 
-          {/* Reproductor Activo en Directo (Transmisión continua sin cortes) */}
           <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black border border-white/10 shadow-inner">
             <StreamPlayer
               stream={activeStream}
-              isLive={true}
-              apiStatus="live"
+              isLive={miniApiStatus !== 'offline'}
+              liveVideoId={resolvedVideoId}
+              apiStatus={miniApiStatus}
+              preferChannelLiveEmbed={preferChannelEmbed}
+              embedBlocked={embedBlocked}
+              latestVideoId={latestVideoId}
               muted={isMuted}
             />
           </div>

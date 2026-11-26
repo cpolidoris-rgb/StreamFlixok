@@ -1,9 +1,27 @@
 'use client';
 
-import { Play, Info, Trophy, MapPin, Calendar, Users, Radio, Sparkles } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
-import Image from 'next/image';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  Play,
+  Info,
+  MapPin,
+  Users,
+  ChevronLeft,
+  ChevronRight,
+  CalendarDays,
+  Radio,
+} from 'lucide-react';
 import Link from 'next/link';
+import messiHeroImg from '@/assets/images/messi_monumental_farewell_1790334322599.jpg';
+import studioHeroImg from '@/assets/images/studio_streamflix_hero_1795604925374.jpg';
+import type { Stream } from '@/lib/data';
+import {
+  isChannelCurrentlyLive,
+  getRealtimeViewerCount,
+  formatViewerCount,
+  normalizeImageUrl,
+} from '@/lib/stream-catalog';
+import { cn } from '@/lib/utils';
 import {
   Dialog,
   DialogContent,
@@ -13,185 +31,393 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog';
 
-const RED_FILTER = { filter: 'invert(18%) sepia(100%) saturate(7413%) hue-rotate(359deg) brightness(101%) contrast(120%)' };
-
-/**
- * Efecto de flashes y reflectores del estadio
- */
-function StadiumFlashes() {
-  const flashes = [
-    { top: '15%', left: '18%', delay: '0.2s' },
-    { top: '35%', left: '78%', delay: '1.4s' },
-    { top: '12%', left: '55%', delay: '2.6s' },
-    { top: '65%', left: '25%', delay: '0.9s' },
-    { top: '25%', left: '88%', delay: '3.1s' },
-    { top: '75%', left: '12%', delay: '1.9s' },
-    { top: '50%', left: '48%', delay: '3.5s' },
-    { top: '18%', left: '38%', delay: '0.6s' },
-  ];
-
-  return (
-    <div className="absolute inset-0 z-10 pointer-events-none overflow-hidden">
-      {flashes.map((f, i) => (
-        <div
-          key={i}
-          className="absolute w-3.5 h-3.5 bg-amber-200/90 rounded-full blur-md animate-camera-flash"
-          style={{
-            top: f.top,
-            left: f.left,
-            animationDelay: f.delay,
-          }}
-        />
-      ))}
-    </div>
-  );
+interface HeroSlide {
+  id: string;
+  kind: 'studio' | 'event' | 'channel';
+  fullBleed?: boolean;
+  eyebrowLabel: string;
+  category: string;
+  metaRight?: string;
+  title: React.ReactNode;
+  description: string;
+  href: string;
+  imageUrl: string;
+  imagePosition?: string;
 }
 
-export default function HeroBanner() {
+const FALLBACK_IMAGE = '/logostream.svg';
+const OLGA_HERO_BG = '/assets/aistudio/fondo-olga_b854fbe3.webp';
+const LUZU_HERO_BG = '/assets/aistudio/proyecto-luzu-tv_34b33902.jpg';
+
+function isOlgaChannel(stream: Stream): boolean {
+  const id = (stream.id || '').toLowerCase();
+  const name = (stream.streamer || '').toLowerCase();
+  return id === 'olga_live' || id === 'olga-envivo' || id === 'olga' || name.includes('olga');
+}
+
+function isLuzuChannel(stream: Stream): boolean {
+  const id = (stream.id || '').toLowerCase();
+  const name = (stream.streamer || '').toLowerCase();
+  return id === 'luzu_live' || id === 'luzu-tv' || id === 'luzu' || name.includes('luzu');
+}
+
+export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+
+  const slides: HeroSlide[] = useMemo(() => {
+    const activeStudio = streams.find(
+      (s) =>
+        s.isWebRTC ||
+        s.broadcastType === 'studio_webrtc' ||
+        (s.id && (String(s.id).startsWith('studio_') || String(s.id).startsWith('live-')))
+    );
+
+    const studioViewers = activeStudio ? getRealtimeViewerCount(activeStudio) : 0;
+
+    const studioSlide: HeroSlide = {
+      id: activeStudio?.id || 'studio_streamflix_live',
+      kind: 'studio',
+      fullBleed: true,
+      eyebrowLabel: 'Señal Propia · En Vivo',
+      category: 'Estudio StreamFLIX',
+      metaRight:
+        studioViewers > 1
+          ? `${formatViewerCount(studioViewers)} viendo`
+          : 'Ultra baja latencia',
+      title: (
+        <>
+          Estudio StreamFLIX en <span className="text-[#e50914]">vivo</span>
+        </>
+      ),
+      description:
+        activeStudio?.description ||
+        'Nuestra señal propia emitida directamente desde el Estudio StreamFLIX con tecnología WebRTC en tiempo real, imagen HD y audio sin demoras.',
+      href: `/stream/${activeStudio?.id || 'studio_streamflix_live'}`,
+      imageUrl: '/assets/aistudio/esta_bcedce72.jpg',
+      imagePosition: 'object-center',
+    };
+
+    const eventSlide: HeroSlide = {
+      id: 'hero-messi-despedida',
+      kind: 'event',
+      fullBleed: true,
+      eyebrowLabel: 'Evento Especial',
+      category: 'Estadio Mâs Monumental',
+      metaRight: 'Transmisión en directo',
+      title: 'Messi: La Despedida de la Selección',
+      description:
+        'El último partido del capitán albiceleste ante más de 85.000 hinchas en Buenos Aires. Cobertura en directo desde la previa hasta el homenaje final.',
+      href: '/stream/tyc-sports',
+      imageUrl: messiHeroImg,
+      imagePosition: 'object-[center_20%]',
+    };
+
+    const luzuStream = streams.find(isLuzuChannel);
+    const olgaStream = streams.find(isOlgaChannel);
+    const luzuViewers = luzuStream ? getRealtimeViewerCount(luzuStream) : 94200;
+    const olgaViewers = olgaStream ? getRealtimeViewerCount(olgaStream) : 88700;
+
+    const luzuSlide: HeroSlide = {
+      id: luzuStream?.id || 'luzu_live',
+      kind: 'channel',
+      fullBleed: true,
+      eyebrowLabel: 'En Vivo Ahora',
+      category: 'Streaming',
+      metaRight: luzuViewers > 0 ? `${formatViewerCount(luzuViewers)} viendo` : 'Señal abierta',
+      title: (
+        <>
+          LUZU en <span className="text-[#e50914]">vivo</span>
+        </>
+      ),
+      description:
+        luzuStream?.description ||
+        'Nadie Dice Nada - Señal oficial en tiempo real de LUZU por StreamFLIX sin cortes.',
+      href: `/stream/${luzuStream?.id || 'luzu_live'}`,
+      imageUrl: LUZU_HERO_BG,
+      imagePosition: 'object-[center_30%]',
+    };
+
+    const olgaSlide: HeroSlide = {
+      id: olgaStream?.id || 'olga_live',
+      kind: 'channel',
+      fullBleed: true,
+      eyebrowLabel: 'En Vivo Ahora',
+      category: 'Streaming',
+      metaRight: olgaViewers > 0 ? `${formatViewerCount(olgaViewers)} viendo` : 'Señal abierta',
+      title: (
+        <>
+          OLGA en <span className="text-[#e50914]">vivo</span>
+        </>
+      ),
+      description:
+        olgaStream?.description ||
+        'Soñé Que Volaba - Señal oficial en tiempo real de OLGA por StreamFLIX sin cortes.',
+      href: `/stream/${olgaStream?.id || 'olga_live'}`,
+      imageUrl: OLGA_HERO_BG,
+      imagePosition: 'object-center',
+    };
+
+    return [studioSlide, eventSlide, luzuSlide, olgaSlide];
+  }, [streams]);
+
+  const totalSlides = slides.length;
+  const safeIndex = activeIndex >= totalSlides ? 0 : activeIndex;
+  const currentSlide = slides[safeIndex];
+
+  const goNext = useCallback(() => {
+    if (totalSlides <= 1) return;
+    setActiveIndex((prev) => (prev + 1) % totalSlides);
+  }, [totalSlides]);
+
+  const goPrev = useCallback(() => {
+    if (totalSlides <= 1) return;
+    setActiveIndex((prev) => (prev - 1 + totalSlides) % totalSlides);
+  }, [totalSlides]);
+
+  useEffect(() => {
+    if (totalSlides <= 1 || isPaused || isDialogOpen) return;
+    const timer = setInterval(goNext, 3000);
+    return () => clearInterval(timer);
+  }, [totalSlides, isPaused, isDialogOpen, goNext]);
+
   return (
-    <div className="relative w-full h-[65vh] md:h-[78vh] overflow-hidden bg-zinc-950 rounded-[40px] mx-auto container shadow-[0_20px_60px_rgba(0,0,0,0.9)] border border-sky-500/20 group">
-      {/* IMAGEN DE FONDO - DESPEDIDA DE MESSI EN EL MONUMENTAL */}
-      <Image
-        src="/messi_monumental_farewell_1790334322599.jpg"
-        alt="Despedida de Lionel Messi - Estadio Monumental"
-        fill
-        className="object-cover object-center opacity-85 transition-transform duration-[25s] group-hover:scale-105 ease-out"
-        priority
-        unoptimized
-      />
-      
-      {/* EFECTO REFLECTORES Y FLASHES */}
-      <StadiumFlashes />
-      
-      {/* MÁSCARAS DE DEGRADADO CINEMATOGRÁFICAS */}
-      <div className="absolute inset-0 bg-gradient-to-r from-black/95 via-black/60 to-black/20 z-10"></div>
-      <div className="absolute bottom-0 left-0 right-0 h-1/2 bg-gradient-to-t from-black via-black/40 to-transparent z-10"></div>
-      <div className="absolute top-0 left-0 right-0 h-28 bg-gradient-to-b from-black/60 to-transparent z-10"></div>
-      
-      {/* CONTENIDO PRINCIPAL */}
-      <div className="absolute inset-0 flex flex-col justify-center px-6 sm:px-12 md:px-20 z-20">
-        <div className="max-w-3xl space-y-5 animate-in fade-in slide-in-from-left-6 duration-1000">
-            {/* BADGES SUPERIORES */}
-            <div className="flex flex-wrap items-center gap-2.5">
-                <Badge className="bg-sky-500/25 text-sky-300 border-sky-400/40 font-black uppercase text-[9px] tracking-[0.25em] px-3.5 py-1 backdrop-blur-md shadow-lg shadow-sky-500/10">
-                  <Radio className="w-2.5 h-2.5 mr-1.5 text-red-500 animate-pulse" /> EVENTO HISTÓRICO
-                </Badge>
-                <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-black uppercase tracking-wider backdrop-blur-md">
-                    <Trophy className="h-3 w-3 fill-amber-400 text-amber-400" />
-                    <span>Homenaje al Capitán Eterno</span>
+    <section
+      aria-label="Destacados en vivo"
+      onMouseEnter={() => setIsPaused(true)}
+      onMouseLeave={() => setIsPaused(false)}
+      className="relative w-full min-h-[500px] h-[66vh] max-h-[720px] overflow-hidden bg-zinc-950 select-none"
+    >
+      {/* Fondo de cada slide con transición suave */}
+      {slides.map((slide, idx) => {
+        const isActive = idx === safeIndex;
+        return (
+          <div
+            key={slide.id}
+            aria-hidden={!isActive}
+            className={cn(
+              'absolute inset-0 transition-opacity duration-500 ease-out',
+              isActive ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none z-0'
+            )}
+          >
+            {slide.fullBleed ? (
+              <img
+                src={slide.imageUrl}
+                alt={typeof slide.title === 'string' ? slide.title : slide.category}
+                className={cn(
+                  'w-full h-full object-cover opacity-100 brightness-110 contrast-110 saturate-105',
+                  slide.imagePosition || 'object-center'
+                )}
+              />
+            ) : (
+              <>
+                <img
+                  src={slide.imageUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    if (e.currentTarget.src !== FALLBACK_IMAGE) {
+                      e.currentTarget.src = FALLBACK_IMAGE;
+                    }
+                  }}
+                  className="w-full h-full object-cover object-center opacity-45 blur-2xl scale-110"
+                />
+                <div className="hidden lg:flex absolute right-14 xl:right-24 top-1/2 -translate-y-1/2 z-20 items-center justify-center w-[420px] xl:w-[480px] aspect-video rounded-2xl overflow-hidden border border-white/15 bg-zinc-900/90 shadow-2xl">
+                  <img
+                    src={slide.imageUrl}
+                    alt={typeof slide.title === 'string' ? slide.title : slide.category}
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      if (e.currentTarget.src !== FALLBACK_IMAGE) {
+                        e.currentTarget.src = FALLBACK_IMAGE;
+                      }
+                    }}
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent pointer-events-none" />
                 </div>
-                <div className="hidden sm:flex items-center gap-1 text-amber-400 font-bold text-xs tracking-widest pl-1">
-                  <span>⭐⭐⭐</span>
-                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+
+      {/* Degradados de contraste para legibilidad */}
+      <div className="absolute inset-0 z-10 pointer-events-none bg-gradient-to-r from-black/95 via-black/60 to-transparent" />
+      <div className="absolute inset-0 z-10 pointer-events-none bg-gradient-to-t from-black via-black/30 to-transparent" />
+      <div className="absolute top-0 left-0 right-0 h-24 z-10 pointer-events-none bg-gradient-to-b from-black/75 to-transparent" />
+
+      {/* Flechas laterales de navegación del carrusel */}
+      {totalSlides > 1 && (
+        <>
+          <button
+            type="button"
+            onClick={goPrev}
+            aria-label="Destacado anterior"
+            className="hidden sm:flex items-center justify-center absolute left-3 lg:left-5 top-1/2 -translate-y-1/2 z-30 h-10 w-10 rounded-full bg-black/50 hover:bg-black/80 border border-white/15 text-white/80 hover:text-white backdrop-blur-md transition-colors"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={goNext}
+            aria-label="Siguiente destacado"
+            className="hidden sm:flex items-center justify-center absolute right-3 lg:right-5 top-1/2 -translate-y-1/2 z-30 h-10 w-10 rounded-full bg-black/50 hover:bg-black/80 border border-white/15 text-white/80 hover:text-white backdrop-blur-md transition-colors"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        </>
+      )}
+
+      {/* Contenido editorial alineado a la grilla */}
+      <div className="relative z-20 w-full max-w-[1600px] mx-auto h-full px-4 sm:px-6 lg:px-10 flex flex-col justify-end pb-12 sm:pb-16">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
+          <div className="max-w-2xl space-y-4">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
+              <span className="inline-block w-2 h-2 rounded-full bg-[#e50914]" aria-hidden="true" />
+              <span className="text-white font-semibold uppercase tracking-wider">
+                {currentSlide.eyebrowLabel}
+              </span>
+              <span aria-hidden="true" className="text-zinc-500">·</span>
+              <span>{currentSlide.category}</span>
+              {currentSlide.metaRight && (
+                <>
+                  <span aria-hidden="true" className="text-zinc-500">·</span>
+                  <span className="tabular-nums">{currentSlide.metaRight}</span>
+                </>
+              )}
             </div>
-            
-            {/* TÍTULO Y SUBTÍTULO */}
-            <div className="flex flex-col">
-              <h1 className="text-6xl sm:text-7xl md:text-8xl lg:text-[7rem] font-black font-headline tracking-tighter text-white uppercase italic leading-none drop-shadow-[0_10px_35px_rgba(0,0,0,0.8)]">
-                MESSI
-              </h1>
-              <div className="flex flex-wrap items-center gap-2 mt-2">
-                <h2 className="text-xs sm:text-sm md:text-base font-black tracking-[0.3em] uppercase text-sky-400 drop-shadow">
-                  La Despedida de la Selección
-                </h2>
-                <span className="text-white/40 hidden sm:inline">•</span>
-                <span className="text-[11px] sm:text-xs font-bold tracking-[0.2em] uppercase text-zinc-300 flex items-center gap-1">
-                  <MapPin className="h-3 w-3 text-red-500" /> Estadio Mâs Monumental
-                </span>
-              </div>
-            </div>
-            
-            {/* DESCRIPCIÓN */}
-            <p className="text-xs sm:text-sm md:text-base text-zinc-200 font-medium leading-relaxed max-w-xl drop-shadow-md">
-              El último partido del más grande de todos los tiempos con la camiseta albiceleste. Una noche inolvidable ante más de 85.000 hinchas en el Monumental para rendir tributo a Lionel Messi.
+
+            <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold tracking-tight text-white leading-tight text-balance">
+              {currentSlide.title}
+            </h1>
+
+            <p className="text-sm sm:text-base text-zinc-200 leading-relaxed max-w-xl line-clamp-2 sm:line-clamp-3">
+              {currentSlide.description}
             </p>
 
-            {/* BOTONES DE ACCIÓN */}
-            <div className="flex flex-wrap items-center gap-4 pt-3">
-              <Link 
-                href="/stream/tyc-sports"
-                className="bg-sky-400 hover:bg-sky-300 text-black font-black px-8 sm:px-10 h-12 text-[11px] rounded-full transition-all active:scale-95 shadow-[0_10px_25px_rgba(56,189,248,0.35)] flex items-center gap-2.5 uppercase tracking-widest hover:ring-2 hover:ring-sky-300/50"
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Link
+                href={currentSlide.href}
+                className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-lg bg-red-600/85 hover:bg-red-600 text-white font-semibold text-sm shadow-[0_0_25px_rgba(229,9,20,0.6)] hover:shadow-[0_0_35px_rgba(229,9,20,0.85)] border border-red-400/40 hover:border-red-300/60 backdrop-blur-xl transition-all duration-300 whitespace-nowrap shrink-0"
               >
-                <Play className="h-3.5 w-3.5 fill-black" /> TRANSMISIÓN EN VIVO
+                <Play className="w-4 h-4 fill-white text-white" />
+                <span>Ver transmisión</span>
               </Link>
 
-              <Dialog>
-                <DialogTrigger asChild>
-                  <button className="bg-white/10 hover:bg-white/20 backdrop-blur-xl text-white font-black px-7 sm:px-8 h-12 text-[11px] rounded-full transition-all active:scale-95 border border-white/20 flex items-center gap-2.5 uppercase tracking-widest">
-                    <Info className="h-3.5 w-3.5" /> DETALLES DEL EVENTO
-                  </button>
-                </DialogTrigger>
-                <DialogContent className="bg-zinc-950 border-sky-500/30 text-white max-w-lg">
-                  <DialogHeader>
-                    <div className="flex items-center gap-2 text-sky-400 text-xs font-black uppercase tracking-widest mb-1">
-                      <Sparkles className="h-4 w-4" /> Cobertura Especial StreamFLIX
-                    </div>
-                    <DialogTitle className="text-2xl font-black uppercase italic text-white tracking-tighter">
-                      La Gran Despedida de Lionel Messi
-                    </DialogTitle>
-                    <DialogDescription className="text-zinc-400 text-xs font-semibold">
-                      Tributo oficial al capitán de la Selección Argentina en el Estadio Monumental.
-                    </DialogDescription>
-                  </DialogHeader>
-
-                  <div className="space-y-4 py-3 text-sm">
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1">
-                        <span className="text-[10px] font-black uppercase tracking-wider text-sky-400 flex items-center gap-1">
-                          <MapPin className="h-3 w-3" /> Estadio
-                        </span>
-                        <p className="font-bold text-white text-xs">Mâs Monumental</p>
-                        <p className="text-[10px] text-zinc-400">Buenos Aires, Argentina</p>
-                      </div>
-
-                      <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1">
-                        <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-1">
-                          <Users className="h-3 w-3" /> Capacidad
-                        </span>
-                        <p className="font-bold text-white text-xs">+85.000 Hinchas</p>
-                        <p className="text-[10px] text-zinc-400">Entradas agotadas</p>
-                      </div>
-                    </div>
-
-                    <div className="p-3.5 rounded-xl bg-sky-950/30 border border-sky-500/20 text-xs space-y-2">
-                      <p className="font-bold text-sky-200">
-                        🇦🇷 Transmisión completa de la despedida:
+              {currentSlide.kind === 'studio' ? (
+                <Link
+                  href="/studio"
+                  className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Radio className="w-4 h-4 text-[#e50914]" />
+                  <span>Transmitir en Estudio</span>
+                </Link>
+              ) : currentSlide.kind === 'event' ? (
+                <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+                  <DialogTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Info className="w-4 h-4" />
+                      <span>Detalles del evento</span>
+                    </button>
+                  </DialogTrigger>
+                  <DialogContent className="bg-zinc-950 border-white/15 text-white max-w-lg">
+                    <DialogHeader>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        Cobertura StreamFLIX
                       </p>
-                      <ul className="list-disc list-inside space-y-1 text-zinc-300 text-[11px]">
-                        <li>Previa en directo desde el campo de juego y vestuarios.</li>
-                        <li>Show musical con artistas invitados y recorrido de sus 10 mejores goles con la Selección.</li>
-                        <li>Entrega de plaqueta de honor por la AFA y vuelta olímpica con la Copa del Mundo.</li>
-                        <li>Partido homenaje con leyendas del fútbol argentino y mundial.</li>
-                      </ul>
-                    </div>
+                      <DialogTitle className="text-2xl font-bold text-white tracking-tight">
+                        La Gran Despedida de Lionel Messi
+                      </DialogTitle>
+                      <DialogDescription className="text-zinc-400 text-sm">
+                        Tributo oficial al capitán de la Selección Argentina en el Estadio Monumental.
+                      </DialogDescription>
+                    </DialogHeader>
 
-                    <div className="pt-2 flex justify-end">
-                      <Link 
+                    <div className="space-y-4 py-2 text-sm">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
+                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
+                            <MapPin className="h-3.5 w-3.5 text-[#e50914]" /> Estadio
+                          </span>
+                          <p className="font-semibold text-white">Mâs Monumental</p>
+                          <p className="text-xs text-zinc-400">Buenos Aires, Argentina</p>
+                        </div>
+
+                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
+                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
+                            <Users className="h-3.5 w-3.5 text-[#e50914]" /> Capacidad
+                          </span>
+                          <p className="font-semibold text-white tabular-nums">+85.000 hinchas</p>
+                          <p className="text-xs text-zinc-400">Entradas agotadas</p>
+                        </div>
+                      </div>
+
+                      <div className="p-4 rounded-lg bg-zinc-900 border border-white/10 text-xs space-y-2">
+                        <p className="font-semibold text-white">Agenda de la transmisión:</p>
+                        <ul className="list-disc list-inside space-y-1 text-zinc-300">
+                          <li>Previa en directo desde el campo de juego y vestuarios.</li>
+                          <li>Show musical y recorrido por los momentos históricos con la Selección.</li>
+                          <li>Homenaje oficial y vuelta olímpica con la Copa del Mundo.</li>
+                          <li>Partido despedida con leyendas del fútbol argentino y mundial.</li>
+                        </ul>
+                      </div>
+
+                      <Link
                         href="/stream/tyc-sports"
-                        className="w-full text-center bg-sky-500 hover:bg-sky-400 text-black font-black py-3 rounded-xl text-xs uppercase tracking-widest transition-all"
+                        className="block w-full text-center bg-[#e50914] hover:bg-[#c80812] text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
                       >
                         Ir a la señal en vivo
                       </Link>
                     </div>
-                  </div>
-                </DialogContent>
-              </Dialog>
+                  </DialogContent>
+                </Dialog>
+              ) : (
+                <Link
+                  href="/schedule"
+                  className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
+                >
+                  <CalendarDays className="w-4 h-4" />
+                  <span>Programación</span>
+                </Link>
+              )}
             </div>
+          </div>
+
+          {/* Indicadores del carrusel */}
+          {totalSlides > 1 && (
+            <div
+              role="tablist"
+              aria-label="Seleccionar destacado"
+              className="flex items-center gap-2 pb-1 shrink-0"
+            >
+              {slides.map((slide, idx) => {
+                const isSelected = idx === safeIndex;
+                return (
+                  <button
+                    key={slide.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    aria-label={`Ver destacado ${idx + 1}: ${slide.title}`}
+                    onClick={() => setActiveIndex(idx)}
+                    className={cn(
+                      'h-1.5 rounded-full transition-all duration-200 cursor-pointer',
+                      isSelected
+                        ? 'w-8 bg-[#e50914]'
+                        : 'w-4 bg-white/35 hover:bg-white/65'
+                    )}
+                  />
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
-
-      {/* LOGO DISCRETO EN ESQUINA PARA FIRMA DE MARCA */}
-      <div className="absolute bottom-8 right-10 z-20 opacity-50 pointer-events-none transition-opacity hover:opacity-100 duration-500 hidden sm:block">
-        <Image
-          src="https://inforosario.com/logostream.png"
-          alt="StreamFLIX Logo"
-          width={100}
-          height={26}
-          style={RED_FILTER}
-          className="h-auto w-auto"
-          unoptimized
-        />
-      </div>
-    </div>
+    </section>
   );
 }

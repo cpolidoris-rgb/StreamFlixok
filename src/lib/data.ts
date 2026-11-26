@@ -32,7 +32,7 @@ export type Stream = {
   tags: string[];
   tagIds?: string[];
   thumbnailUrl: string;
-  platform: 'YouTube' | 'Twitch' | 'Kick' | 'Spotify' | 'Otro';
+  platform: 'YouTube' | 'Twitch' | 'Kick' | 'Spotify' | 'WebRTC' | 'Otro';
   platformChannelId?: string;
   streamUrl?: string;
   liveVideoId?: string;
@@ -45,6 +45,9 @@ export type Stream = {
   isWebRTC?: boolean;
   broadcastType?: string;
   isLive?: boolean;
+  hostOrigin?: string;
+  hostPeerId?: string;
+  roomPeerId?: string;
   startedAt?: Timestamp;
   lastOnlineAt?: Timestamp;
 };

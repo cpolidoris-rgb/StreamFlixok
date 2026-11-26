@@ -28,9 +28,10 @@ import {
 import AppHeader from './app-header';
 import { useUser } from '@/firebase/auth/use-user';
 import { useFirestore } from '@/firebase/provider';
-import { collection, addDoc, serverTimestamp, doc, updateDoc, onSnapshot } from 'firebase/firestore';
+import { collection, addDoc, setDoc, serverTimestamp, doc, updateDoc, onSnapshot } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
 import { RTC_CONFIG } from '@/lib/webrtc-config';
+import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import {
   startStudioBroadcast,
   sendStudioHeartbeat,
@@ -55,7 +56,13 @@ export default function BroadcastStudio() {
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
-  const peerConnectionsRef = useRef<Map<string, { pc: RTCPeerConnection; unsubCandidates?: () => void }>>(new Map());
+  const peerConnectionsRef = useRef<Map<string, { pc: RTCPeerConnection; unsubCandidates?: () => void; candInterval?: any; addCandidateDirect?: (c: any) => void }>>(new Map());
+  const peerJsCallsRef = useRef<Map<string, { call: MediaConnection; conn?: DataConnection }>>(new Map());
+  const processingViewersRef = useRef<Set<string>>(new Set());
+  const sessionPeerRef = useRef<Peer | null>(null);
+  const roomPeerRef = useRef<Peer | null>(null);
+  const hostPeerIdRef = useRef<string | undefined>(undefined);
+  const roomPeerIdRef = useRef<string | undefined>(undefined);
 
   const [isMediaReady, setIsMediaReady] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -79,11 +86,11 @@ export default function BroadcastStudio() {
 
   // Form Data
   const [formData, setFormData] = useState({
-    streamer: user?.displayName || '',
-    title: '',
+    streamer: user?.displayName || 'Mi Canal en Vivo',
+    title: 'Transmisión en Vivo desde el Estudio',
     category: 'Streaming',
     description: '',
-    platform: 'YouTube',
+    platform: 'Otro',
     channelOrVideoId: '',
   });
 
@@ -131,11 +138,52 @@ export default function BroadcastStudio() {
     }
   }, [user]);
 
-  // Request & Setup Media Devices
-  const startCamera = async (videoId?: string, audioId?: string) => {
+  const updateLiveViewerCount = () => {
+    const count = peerConnectionsRef.current.size + peerJsCallsRef.current.size;
+    setLiveViewers(Math.max(1, count));
+  };
+
+  const syncTracksToActivePeers = async (mediaStream: MediaStream) => {
+    const newVideoTrack = mediaStream.getVideoTracks()[0] || null;
+    const newAudioTrack = mediaStream.getAudioTracks()[0] || null;
+
+    const updatePc = async (pc?: RTCPeerConnection | null) => {
+      if (!pc) return;
+      const transceivers = pc.getTransceivers();
+      for (const t of transceivers) {
+        const kind = t.receiver?.track?.kind || t.sender?.track?.kind;
+        if (kind === 'video' && newVideoTrack) {
+          try {
+            if (t.direction === 'inactive' || t.direction === 'recvonly') {
+              t.direction = 'sendonly';
+            }
+            await t.sender.replaceTrack(newVideoTrack);
+            (t.sender as any).setStreams?.(mediaStream);
+          } catch {}
+        } else if (kind === 'audio' && newAudioTrack) {
+          try {
+            if (t.direction === 'inactive' || t.direction === 'recvonly') {
+              t.direction = 'sendonly';
+            }
+            await t.sender.replaceTrack(newAudioTrack);
+            (t.sender as any).setStreams?.(mediaStream);
+          } catch {}
+        }
+      }
+    };
+
+    for (const entry of peerConnectionsRef.current.values()) {
+      await updatePc(entry.pc);
+    }
+    for (const entry of peerJsCallsRef.current.values()) {
+      await updatePc(entry.call?.peerConnection);
+    }
+  };
+
+  // Request & Setup Media Devices (resilient fallback if only cam or only mic is present)
+  const startCamera = async (videoId?: string, audioId?: string): Promise<MediaStream | null> => {
     try {
       setMediaError(null);
-      // Stop any existing tracks
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
@@ -143,39 +191,56 @@ export default function BroadcastStudio() {
         audioContextRef.current.close().catch(() => {});
       }
 
-      const constraints: MediaStreamConstraints = {
-        video: videoId ? { deviceId: { exact: videoId }, width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1280 }, height: { ideal: 720 } },
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMediaError('Tu navegador no soporta captura de cámara y micrófono en este contexto (se requiere HTTPS).');
+        setIsMediaReady(false);
+        return null;
+      }
+
+      let mediaStream: MediaStream | null = null;
+      const primaryConstraints: MediaStreamConstraints = {
+        video: videoId
+          ? { deviceId: { exact: videoId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: audioId ? { deviceId: { exact: audioId } } : true,
       };
 
-      const mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia(primaryConstraints);
+      } catch (primaryErr: any) {
+        if (primaryErr?.name === 'NotAllowedError' || primaryErr?.name === 'PermissionDeniedError') {
+          throw primaryErr;
+        }
+        // Fallback: relax constraints or try video-only / audio-only
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        } catch {
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          } catch {
+            mediaStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          }
+        }
+      }
+
+      if (!mediaStream) return null;
+
       streamRef.current = mediaStream;
 
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
+        videoRef.current.play().catch(() => {});
       }
 
-      // Update active WebRTC peer connections with new tracks
-      if (peerConnectionsRef.current.size > 0) {
-        const newVideoTrack = mediaStream.getVideoTracks()[0];
-        const newAudioTrack = mediaStream.getAudioTracks()[0];
-        peerConnectionsRef.current.forEach(({ pc }) => {
-          pc.getSenders().forEach((sender) => {
-            if (sender.track?.kind === 'video' && newVideoTrack) {
-              sender.replaceTrack(newVideoTrack).catch(() => {});
-            } else if (sender.track?.kind === 'audio' && newAudioTrack) {
-              sender.replaceTrack(newAudioTrack).catch(() => {});
-            }
-          });
-        });
-      }
+      await syncTracksToActivePeers(mediaStream);
 
+      const hasVideo = mediaStream.getVideoTracks().length > 0;
+      const hasAudio = mediaStream.getAudioTracks().length > 0;
       setIsMediaReady(true);
-      setCameraEnabled(true);
-      setMicEnabled(true);
+      setCameraEnabled(hasVideo);
+      setMicEnabled(hasAudio);
       setIsScreenSharing(false);
 
-      // Enumerate available devices
       const devices = await navigator.mediaDevices.enumerateDevices();
       setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
       setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
@@ -207,22 +272,22 @@ export default function BroadcastStudio() {
           };
           updateAudioLevel();
         }
-      } catch (err) {
-        // Fallback for audio metering
-      }
+      } catch {}
+
+      return mediaStream;
     } catch (err: any) {
       console.warn('Could not access media devices:', err);
       setMediaError(
         'No se pudo acceder a la cámara o micrófono. Asegúrate de otorgar permisos al navegador o de tener un dispositivo conectado.'
       );
       setIsMediaReady(false);
+      return null;
     }
   };
 
   // Switch to Screen Share
   const toggleScreenShare = async () => {
     if (isScreenSharing) {
-      // Revert to camera
       await startCamera(selectedVideoDevice, selectedAudioDevice);
       return;
     }
@@ -233,13 +298,11 @@ export default function BroadcastStudio() {
         return;
       }
       const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-      
-      // Stop old video tracks
+
       if (streamRef.current) {
         streamRef.current.getVideoTracks().forEach((t) => t.stop());
       }
 
-      // Preserve mic audio if available
       const micAudioTrack = streamRef.current?.getAudioTracks()[0];
       const newStream = new MediaStream();
       displayStream.getVideoTracks().forEach((t) => newStream.addTrack(t));
@@ -252,28 +315,17 @@ export default function BroadcastStudio() {
       streamRef.current = newStream;
       if (videoRef.current) {
         videoRef.current.srcObject = newStream;
+        videoRef.current.play().catch(() => {});
       }
       setIsScreenSharing(true);
+      setCameraEnabled(true);
 
-      // Update active WebRTC peer connections with screen share track
-      if (peerConnectionsRef.current.size > 0) {
-        const newVideoTrack = newStream.getVideoTracks()[0];
-        peerConnectionsRef.current.forEach(({ pc }) => {
-          pc.getSenders().forEach((sender) => {
-            if (sender.track?.kind === 'video' && newVideoTrack) {
-              sender.replaceTrack(newVideoTrack).catch(() => {});
-            }
-          });
-        });
-      }
+      await syncTracksToActivePeers(newStream);
 
-      // Handle user stopping screen share from browser banner
       displayStream.getVideoTracks()[0].onended = () => {
         startCamera(selectedVideoDevice, selectedAudioDevice);
       };
-    } catch (err) {
-      // User cancelled screen share
-    }
+    } catch {}
   };
 
   // Toggle Camera
@@ -312,84 +364,120 @@ export default function BroadcastStudio() {
     };
   }, []);
 
-  // Broadcast timer and viewer simulation
+  // Broadcast timer
   useEffect(() => {
     let timer: NodeJS.Timeout | null = null;
-    let viewerInterval: NodeJS.Timeout | null = null;
 
     if (isBroadcasting) {
       timer = setInterval(() => {
         setBroadcastDuration((prev) => prev + 1);
       }, 1000);
-
-      viewerInterval = setInterval(() => {
-        setLiveViewers((prev) => {
-          const delta = Math.floor(Math.random() * 5) - 1; // +0 to +3 on average
-          return Math.max(1, prev + delta);
-        });
-      }, 6000);
     } else {
       setBroadcastDuration(0);
     }
 
     return () => {
       if (timer) clearInterval(timer);
-      if (viewerInterval) clearInterval(viewerInterval);
     };
   }, [isBroadcasting]);
 
-  // Capture video frame to create a thumbnail
+  // Capture compact video frame to create a thumbnail
   const captureVideoSnapshot = (): string => {
-    if (!videoRef.current) {
-      return 'https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?auto=format&fit=crop&w=1200&q=80';
+    if (!videoRef.current || !videoRef.current.videoWidth) {
+      return '/studio-streamflix-hero.jpg';
     }
     try {
       const canvas = document.createElement('canvas');
-      canvas.width = 640;
-      canvas.height = 360;
+      canvas.width = 320;
+      canvas.height = 180;
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-        return canvas.toDataURL('image/jpeg', 0.85);
+        return canvas.toDataURL('image/jpeg', 0.65);
       }
-    } catch (e) {
-      // Fallback
-    }
-    return 'https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?auto=format&fit=crop&w=1200&q=80';
+    } catch {}
+    return '/studio-streamflix-hero.jpg';
   };
 
   // Start Live Broadcast
   const handleStartBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.streamer.trim() || !formData.title.trim()) {
-      toast({ title: 'Completa el nombre y título para transmitir' });
-      return;
+
+    // Ensure camera/mic is initialized BEFORE going live so remote viewers immediately get tracks
+    if (!streamRef.current || streamRef.current.getTracks().length === 0) {
+      const activeStream = await startCamera(selectedVideoDevice, selectedAudioDevice);
+      if (!activeStream || activeStream.getTracks().length === 0) {
+        toast({
+          title: 'Cámara o micrófono requeridos',
+          description: 'Autoriza el acceso a tu cámara/micrófono o usa Compartir Pantalla antes de salir al aire.',
+        });
+        return;
+      }
     }
+
+    const finalStreamer = formData.streamer.trim() || user?.displayName || 'Mi Canal en Vivo';
+    const finalTitle = formData.title.trim() || 'Transmisión en Vivo desde el Estudio';
 
     const snapshot = captureVideoSnapshot();
     setCapturedThumbnail(snapshot);
 
-    const generatedId = 'studio_' + Date.now();
+    const generatedId = 'studio_streamflix_live';
+    const cleanId = generatedId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const sessionNonce = Math.random().toString(36).slice(2, 8);
+    const sessionPeerId = `sf_host_${cleanId}_${sessionNonce}`;
+    const roomPeerId = `sf_room_${cleanId}`;
 
-    // 1. Guardar en el servidor de streaming WebRTC
+    hostPeerIdRef.current = sessionPeerId;
+    roomPeerIdRef.current = roomPeerId;
+
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
+    // 1. Register on local server & global cloud discovery
     const serverBroadcast = await startStudioBroadcast({
       id: generatedId,
-      title: formData.title.trim(),
-      streamer: formData.streamer.trim(),
+      title: finalTitle,
+      streamer: finalStreamer,
       category: formData.category,
       description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
       thumbnailUrl: snapshot,
+      hostOrigin: currentOrigin,
+      hostPeerId: sessionPeerId,
+      roomPeerId,
     });
 
     const docId = serverBroadcast?.id || generatedId;
 
-    // 2. Intento de replicación opcional en Firestore
+    // Save locally for same-browser instant detection
+    const localBroadcastData = {
+      id: docId,
+      title: finalTitle,
+      streamer: finalStreamer,
+      category: formData.category,
+      description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
+      viewerCount: 1,
+      thumbnailUrl: snapshot,
+      platform: 'WebRTC',
+      isWebRTC: true,
+      broadcastType: 'studio_webrtc',
+      status: 'published',
+      situation: 'live',
+      isLive: true,
+      hostOrigin: currentOrigin,
+      hostPeerId: sessionPeerId,
+      roomPeerId,
+      lastHeartbeat: Date.now(),
+    };
+    try {
+      localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(localBroadcastData));
+    } catch {}
+
+    // 2. Optional Firestore sync
     try {
       if (firestore) {
-        await addDoc(collection(firestore, 'streams'), {
+        await setDoc(doc(firestore, 'streams', docId), {
           id: docId,
-          title: formData.title.trim(),
-          streamer: formData.streamer.trim(),
+          title: finalTitle,
+          streamer: finalStreamer,
           category: formData.category,
           description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
           viewerCount: 1,
@@ -400,126 +488,455 @@ export default function BroadcastStudio() {
           broadcastType: 'studio_webrtc',
           status: 'published',
           situation: 'live',
+          hostPeerId: sessionPeerId,
+          roomPeerId,
           startedAt: serverTimestamp(),
           ownerId: user?.uid || 'studio-host',
           featured: true,
-        }).catch(() => {});
+        }, { merge: true }).catch(() => {});
       }
-    } catch (err) {}
+    } catch {}
 
     setBroadcastId(docId);
+    setLiveViewers(1);
     setIsBroadcasting(true);
     toast({
       title: '🔴 ¡Estás Al Aire en StreamFLIX!',
-      description: 'Tu transmisión WebRTC en vivo ya está disponible para todo el mundo.',
+      description: 'Tu señal WebRTC en vivo ya está lista para conectarse desde cualquier PC.',
     });
   };
 
-  // Heartbeat continuo para mantener la señal activa en el servidor
+  // Heartbeat continuo para mantener la señal activa en el servidor y nube
   useEffect(() => {
     if (!isBroadcasting || !broadcastId) return;
     const interval = setInterval(async () => {
-      const count = await sendStudioHeartbeat(broadcastId);
-      setLiveViewers(Math.max(1, count));
-    }, 4000);
+      const serverCount = await sendStudioHeartbeat(broadcastId, {
+        title: formData.title.trim() || 'Transmisión en Vivo desde el Estudio',
+        streamer: formData.streamer.trim() || user?.displayName || 'Estudio StreamFLIX',
+        category: formData.category,
+        thumbnailUrl: capturedThumbnail || '/studio-streamflix-hero.jpg',
+        hostPeerId: hostPeerIdRef.current,
+        roomPeerId: roomPeerIdRef.current,
+      });
+      const activePeers = peerConnectionsRef.current.size + peerJsCallsRef.current.size;
+      const totalViewers = Math.max(1, activePeers, serverCount);
+      setLiveViewers(totalViewers);
+      try {
+        const item = localStorage.getItem('streamflix_active_studio_broadcast');
+        if (item) {
+          const parsed = JSON.parse(item);
+          parsed.lastHeartbeat = Date.now();
+          parsed.viewerCount = totalViewers;
+          if (hostPeerIdRef.current) parsed.hostPeerId = hostPeerIdRef.current;
+          if (roomPeerIdRef.current) parsed.roomPeerId = roomPeerIdRef.current;
+          localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(parsed));
+        }
+      } catch {}
+    }, 3000);
     return () => clearInterval(interval);
   }, [isBroadcasting, broadcastId]);
 
-  // WebRTC Host Signaling Engine: Recibe espectadores en tiempo real y les envía audio/video
+  // Dual-Engine WebRTC Host Signaling: PeerJS Cloud (cross-PC / cross-URL) + Direct HTTP/BroadcastChannel
   useEffect(() => {
     if (!isBroadcasting || !broadcastId) return;
 
     let isCancelled = false;
+    let bc: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      try {
+        bc = new BroadcastChannel(`streamflix_studio_${broadcastId}`);
+      } catch {}
+    }
 
-    const interval = setInterval(async () => {
-      if (isCancelled) return;
-      const offers = await pollBroadcasterOffers(broadcastId);
-      for (const { viewerId, offer } of offers) {
-        if (peerConnectionsRef.current.has(viewerId)) continue;
+    // --- ENGINE 1: PEERJS CLOUD HOST (works across ais-dev <-> ais-pre & any PCs) ---
+    const attachPeerHandlers = (peer: Peer) => {
+      peer.on('connection', (conn) => {
+        if (isCancelled) {
+          conn.close();
+          return;
+        }
 
+        const serveViewer = () => {
+          if (isCancelled || !streamRef.current) return;
+          const existing = peerJsCallsRef.current.get(conn.peer);
+          if (existing) {
+            try { existing.call.close(); } catch {}
+            peerJsCallsRef.current.delete(conn.peer);
+          }
+
+          try {
+            const call = peer.call(conn.peer, streamRef.current);
+            if (!call) return;
+
+            peerJsCallsRef.current.set(conn.peer, { call, conn });
+            updateLiveViewerCount();
+
+            const cleanupCall = () => {
+              const cur = peerJsCallsRef.current.get(conn.peer);
+              if (cur && cur.call === call) {
+                peerJsCallsRef.current.delete(conn.peer);
+                updateLiveViewerCount();
+              }
+            };
+
+            call.on('close', cleanupCall);
+            call.on('error', cleanupCall);
+
+            // Monitor underlying RTCPeerConnection state
+            const checkPcTimer = setInterval(() => {
+              if (isCancelled || !peerJsCallsRef.current.has(conn.peer)) {
+                clearInterval(checkPcTimer);
+                return;
+              }
+              const ice = call.peerConnection?.iceConnectionState;
+              if (ice === 'failed' || ice === 'closed') {
+                clearInterval(checkPcTimer);
+                cleanupCall();
+              }
+            }, 3000);
+          } catch (err) {
+            console.warn('PeerJS call to viewer failed:', err);
+          }
+        };
+
+        conn.on('data', (msg: any) => {
+          if (isCancelled) return;
+          if (msg && msg.type === 'watch_request') {
+            serveViewer();
+          }
+        });
+
+        conn.on('open', () => {
+          try {
+            conn.send({
+              type: 'broadcast_meta',
+              broadcastId,
+              title: formData.title,
+              streamer: formData.streamer,
+              hostPeerId: hostPeerIdRef.current,
+            });
+          } catch {}
+        });
+
+        conn.on('close', () => {
+          const cur = peerJsCallsRef.current.get(conn.peer);
+          if (cur) {
+            try { cur.call.close(); } catch {}
+            peerJsCallsRef.current.delete(conn.peer);
+            updateLiveViewerCount();
+          }
+        });
+      });
+
+      peer.on('call', (incomingCall) => {
+        if (isCancelled || !streamRef.current) {
+          incomingCall.close();
+          return;
+        }
         try {
-          const pc = new RTCPeerConnection(RTC_CONFIG);
+          incomingCall.answer(streamRef.current);
+          peerJsCallsRef.current.set(incomingCall.peer, { call: incomingCall });
+          updateLiveViewerCount();
+          incomingCall.on('close', () => {
+            peerJsCallsRef.current.delete(incomingCall.peer);
+            updateLiveViewerCount();
+          });
+          incomingCall.on('error', () => {
+            peerJsCallsRef.current.delete(incomingCall.peer);
+            updateLiveViewerCount();
+          });
+        } catch {}
+      });
+    };
 
-          // Agregar pistas activas de cámara y micrófono
-          if (streamRef.current) {
+    const initSessionPeer = () => {
+      const targetId = hostPeerIdRef.current || `sf_host_${broadcastId}_${Date.now()}`;
+      hostPeerIdRef.current = targetId;
+      try {
+        const peer = new Peer(targetId, { config: RTC_CONFIG, debug: 0 });
+        sessionPeerRef.current = peer;
+        attachPeerHandlers(peer);
+        peer.on('error', (err: any) => {
+          if (isCancelled) return;
+          if (err?.type === 'disconnected' || err?.type === 'network') {
+            try { peer.reconnect(); } catch {}
+          }
+        });
+      } catch {}
+    };
+
+    const tryClaimRoomPeer = () => {
+      if (isCancelled || roomPeerRef.current) return;
+      const roomId = roomPeerIdRef.current || `sf_room_${broadcastId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      roomPeerIdRef.current = roomId;
+      try {
+        const peer = new Peer(roomId, { config: RTC_CONFIG, debug: 0 });
+        attachPeerHandlers(peer);
+        peer.on('open', () => {
+          if (isCancelled) {
+            try { peer.destroy(); } catch {}
+            return;
+          }
+          roomPeerRef.current = peer;
+        });
+        peer.on('error', () => {
+          // If room alias is temporarily held by a recently closed tab, destroy quietly and retry later
+          try { peer.destroy(); } catch {}
+          if (roomPeerRef.current === peer) {
+            roomPeerRef.current = null;
+          }
+        });
+      } catch {}
+    };
+
+    initSessionPeer();
+    tryClaimRoomPeer();
+    const roomRetryInterval = setInterval(() => {
+      if (!isCancelled && !roomPeerRef.current) {
+        tryClaimRoomPeer();
+      }
+    }, 8000);
+
+    // --- ENGINE 2: DIRECT WEBRTC + SAME-ORIGIN HTTP / BROADCASTCHANNEL ---
+    const handleNewViewerOffer = async (viewerId: string, offer: RTCSessionDescriptionInit) => {
+      if (peerConnectionsRef.current.has(viewerId) || processingViewersRef.current.has(viewerId)) return;
+      processingViewersRef.current.add(viewerId);
+
+      try {
+        const pc = new RTCPeerConnection(RTC_CONFIG);
+
+        const pendingViewerCandidates: any[] = [];
+        const addedViewerCandidates = new Set<string>();
+        const queuedHostCandidates: RTCIceCandidateInit[] = [];
+        let answerSent = false;
+
+        const drainViewerCandidates = async () => {
+          while (pendingViewerCandidates.length > 0) {
+            const cand = pendingViewerCandidates.shift();
+            if (cand) {
+              const key = JSON.stringify(cand);
+              if (!addedViewerCandidates.has(key)) {
+                addedViewerCandidates.add(key);
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                } catch {}
+              }
+            }
+          }
+        };
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            const candJson = event.candidate.toJSON();
+            try {
+              bc?.postMessage({
+                type: 'host_candidate',
+                viewerId,
+                candidate: candJson,
+              });
+            } catch {}
+            if (answerSent) {
+              sendCandidate(broadcastId, viewerId, 'host', candJson);
+            } else {
+              queuedHostCandidates.push(candJson);
+            }
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          const state = pc.connectionState;
+          if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+            const entry = peerConnectionsRef.current.get(viewerId);
+            if (entry?.candInterval) clearInterval(entry.candInterval);
+            pc.close();
+            peerConnectionsRef.current.delete(viewerId);
+            processingViewersRef.current.delete(viewerId);
+            updateLiveViewerCount();
+          } else if (state === 'connected') {
+            updateLiveViewerCount();
+          }
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        await drainViewerCandidates();
+
+        if (streamRef.current) {
+          const videoTrack = streamRef.current.getVideoTracks()[0];
+          const audioTrack = streamRef.current.getAudioTracks()[0];
+          const transceivers = pc.getTransceivers();
+
+          if (transceivers.length > 0) {
+            for (const t of transceivers) {
+              const kind = t.receiver.track.kind;
+              if (kind === 'video' && videoTrack) {
+                t.direction = 'sendonly';
+                await t.sender.replaceTrack(videoTrack);
+                (t.sender as any).setStreams?.(streamRef.current);
+              } else if (kind === 'audio' && audioTrack) {
+                t.direction = 'sendonly';
+                await t.sender.replaceTrack(audioTrack);
+                (t.sender as any).setStreams?.(streamRef.current);
+              }
+            }
+          } else {
             streamRef.current.getTracks().forEach((track) => {
               pc.addTrack(track, streamRef.current!);
             });
           }
-
-          // Enviar candidatos ICE del host al servidor
-          pc.onicecandidate = (event) => {
-            if (event.candidate) {
-              sendCandidate(broadcastId, viewerId, 'host', event.candidate.toJSON());
-            }
-          };
-
-          // Monitor de estado de conexión
-          pc.onconnectionstatechange = () => {
-            const state = pc.connectionState;
-            if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-              const entry: any = peerConnectionsRef.current.get(viewerId);
-              if (entry?.candInterval) clearInterval(entry.candInterval);
-              pc.close();
-              peerConnectionsRef.current.delete(viewerId);
-              setLiveViewers(Math.max(1, peerConnectionsRef.current.size));
-            } else if (state === 'connected') {
-              setLiveViewers(Math.max(1, peerConnectionsRef.current.size));
-            }
-          };
-
-          // Configurar oferta remota y generar respuesta
-          await pc.setRemoteDescription(new RTCSessionDescription(offer));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-
-          // Enviar respuesta al espectador a través del servidor
-          await sendHostAnswer(broadcastId, viewerId, {
-            type: answer.type,
-            sdp: answer.sdp,
-          });
-
-          // Polling de candidatos enviados por este espectador
-          const candInterval = setInterval(async () => {
-            if (isCancelled || pc.connectionState === 'closed') return;
-            const viewerCands = await getCandidates(broadcastId, viewerId, 'host');
-            for (const cand of viewerCands) {
-              try {
-                if (pc.remoteDescription) {
-                  await pc.addIceCandidate(new RTCIceCandidate(cand));
-                }
-              } catch (e) {}
-            }
-          }, 500);
-
-          peerConnectionsRef.current.set(viewerId, { pc, candInterval } as any);
-          setLiveViewers(Math.max(1, peerConnectionsRef.current.size));
-        } catch (err) {
-          console.warn('Error conectando WebRTC para espectador:', viewerId, err);
         }
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        const answerPayload = {
+          type: answer.type,
+          sdp: answer.sdp,
+        };
+        try {
+          bc?.postMessage({
+            type: 'host_answer',
+            viewerId,
+            answer: answerPayload,
+          });
+        } catch {}
+
+        const initialHostCands = queuedHostCandidates.splice(0, queuedHostCandidates.length);
+        answerSent = true;
+        await sendHostAnswer(broadcastId, viewerId, answerPayload, initialHostCands);
+
+        // Flush any candidates generated during sendHostAnswer await
+        while (queuedHostCandidates.length > 0) {
+          const c = queuedHostCandidates.shift();
+          if (c) sendCandidate(broadcastId, viewerId, 'host', c);
+        }
+
+        const candInterval = setInterval(async () => {
+          if (isCancelled || pc.connectionState === 'closed') return;
+          const viewerCands = await getCandidates(broadcastId, viewerId, 'host');
+          for (const cand of viewerCands) {
+            const key = JSON.stringify(cand);
+            if (addedViewerCandidates.has(key)) continue;
+            if (pc.remoteDescription) {
+              addedViewerCandidates.add(key);
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {}
+            } else {
+              pendingViewerCandidates.push(cand);
+            }
+          }
+        }, 350);
+
+        peerConnectionsRef.current.set(viewerId, {
+          pc,
+          candInterval,
+          addCandidateDirect: async (cand: any) => {
+            const key = JSON.stringify(cand);
+            if (addedViewerCandidates.has(key)) return;
+            if (pc.remoteDescription) {
+              addedViewerCandidates.add(key);
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {}
+            } else {
+              pendingViewerCandidates.push(cand);
+            }
+          },
+        });
+
+        updateLiveViewerCount();
+      } catch (err) {
+        console.warn('Error conectando WebRTC directo para espectador:', viewerId, err);
+        processingViewersRef.current.delete(viewerId);
       }
-    }, 1000);
+    };
+
+    if (bc) {
+      bc.onmessage = (event) => {
+        if (isCancelled || !event.data) return;
+        const { type, viewerId, offer, candidate } = event.data;
+        if (type === 'viewer_offer' && viewerId && offer) {
+          handleNewViewerOffer(viewerId, offer);
+        } else if (type === 'viewer_candidate' && viewerId && candidate) {
+          const entry = peerConnectionsRef.current.get(viewerId);
+          entry?.addCandidateDirect?.(candidate);
+        }
+      };
+    }
+
+    const pollInterval = setInterval(async () => {
+      if (isCancelled) return;
+      const offers = await pollBroadcasterOffers(broadcastId);
+      for (const { viewerId, offer } of offers) {
+        handleNewViewerOffer(viewerId, offer);
+      }
+    }, 450);
+
+    const handleBeforeUnload = () => {
+      try {
+        sessionPeerRef.current?.destroy();
+        roomPeerRef.current?.destroy();
+      } catch {}
+      try {
+        if (navigator.sendBeacon) {
+          const blob = new Blob([JSON.stringify({ broadcastId })], { type: 'application/json' });
+          navigator.sendBeacon('/api/studio/stop', blob);
+        }
+      } catch {}
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
       isCancelled = true;
-      clearInterval(interval);
-      peerConnectionsRef.current.forEach((entry: any) => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      clearInterval(pollInterval);
+      clearInterval(roomRetryInterval);
+      if (bc) {
+        try { bc.close(); } catch {}
+      }
+      peerConnectionsRef.current.forEach((entry) => {
         if (entry.candInterval) clearInterval(entry.candInterval);
-        entry.pc.close();
+        entry.pc?.close?.();
       });
       peerConnectionsRef.current.clear();
+      processingViewersRef.current.clear();
+
+      peerJsCallsRef.current.forEach(({ call, conn }) => {
+        try { call.close(); } catch {}
+        try { conn?.close(); } catch {}
+      });
+      peerJsCallsRef.current.clear();
+
+      try { sessionPeerRef.current?.destroy(); } catch {}
+      sessionPeerRef.current = null;
+      try { roomPeerRef.current?.destroy(); } catch {}
+      roomPeerRef.current = null;
     };
   }, [isBroadcasting, broadcastId]);
 
   // End Live Broadcast
   const handleStopBroadcast = async () => {
-    peerConnectionsRef.current.forEach((entry: any) => {
+    peerConnectionsRef.current.forEach((entry) => {
       if (entry.candInterval) clearInterval(entry.candInterval);
       entry.pc.close();
     });
     peerConnectionsRef.current.clear();
 
+    peerJsCallsRef.current.forEach(({ call, conn }) => {
+      try { call.close(); } catch {}
+      try { conn?.close(); } catch {}
+    });
+    peerJsCallsRef.current.clear();
+
+    try { sessionPeerRef.current?.destroy(); } catch {}
+    sessionPeerRef.current = null;
+    try { roomPeerRef.current?.destroy(); } catch {}
+    roomPeerRef.current = null;
+
     if (broadcastId) {
+      try {
+        localStorage.removeItem('streamflix_active_studio_broadcast');
+      } catch {}
       await stopStudioBroadcast(broadcastId);
       if (firestore) {
         try {
@@ -527,14 +944,14 @@ export default function BroadcastStudio() {
             situation: 'offline',
             lastOnlineAt: serverTimestamp(),
           }).catch(() => {});
-        } catch (err) {}
+        } catch {}
       }
     }
 
     setIsBroadcasting(false);
     toast({
       title: 'Transmisión Finalizada',
-      description: `Transmitiste durante ${formatTime(broadcastDuration)} minutos con un pico de ${liveViewers} espectadores.`,
+      description: `Transmitiste durante ${formatTime(broadcastDuration)} minutos.`,
     });
   };
 
@@ -564,7 +981,7 @@ export default function BroadcastStudio() {
             ? formData.channelOrVideoId.split('v=')[1]?.substring(0, 11)
             : formData.channelOrVideoId,
           description: formData.description,
-          thumbnailUrl: 'https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?auto=format&fit=crop&w=1200&q=80',
+          thumbnailUrl: '/studio-streamflix-hero.jpg',
           status: 'published',
           viewerCount: 25,
           tags: [formData.category, formData.platform],
@@ -572,7 +989,7 @@ export default function BroadcastStudio() {
           ownerId: user?.uid || 'guest-streamer',
         });
       }
-    } catch (err) {}
+    } catch {}
     setExternalSubmitted(true);
     toast({ title: '¡Canal enlazado con éxito en StreamFLIX!' });
   };
@@ -1025,30 +1442,39 @@ export default function BroadcastStudio() {
                     </div>
 
                     {/* Copiar Link */}
-                    <div className="space-y-2">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 block">
-                        Enlace para compartir con espectadores:
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <input
-                          readOnly
-                          value={typeof window !== 'undefined' ? `${window.location.origin}/stream/${broadcastId}` : ''}
-                          className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-zinc-300 font-mono focus:outline-none"
-                        />
-                        <button
-                          onClick={() => {
-                            if (typeof window !== 'undefined') {
-                              navigator.clipboard.writeText(`${window.location.origin}/stream/${broadcastId}`);
-                              toast({ title: '¡Enlace copiado al portapapeles!' });
-                            }
-                          }}
-                          className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all cursor-pointer"
-                          title="Copiar Link"
-                        >
-                          <Copy className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
+                    {(() => {
+                      const shareUrl =
+                        typeof window !== 'undefined' && broadcastId
+                          ? `${window.location.origin.replace('https://ais-dev-', 'https://ais-pre-')}/stream/${broadcastId}`
+                          : '';
+                      return (
+                        <div className="space-y-2">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 block">
+                            Enlace para compartir con espectadores (otra PC / celular):
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <input
+                              readOnly
+                              value={shareUrl}
+                              className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-zinc-300 font-mono focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (shareUrl) {
+                                  navigator.clipboard.writeText(shareUrl);
+                                  toast({ title: '¡Enlace copiado al portapapeles!' });
+                                }
+                              }}
+                              className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all cursor-pointer"
+                              title="Copiar Link"
+                            >
+                              <Copy className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* GUÍA DE CONEXIÓN DESDE OTRA PC */}
                     <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-2">
