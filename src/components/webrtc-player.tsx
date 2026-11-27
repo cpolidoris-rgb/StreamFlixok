@@ -215,6 +215,17 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         peer.on('open', (assignedId) => {
           if (isCancelled) return;
           viewerPeerId = assignedId;
+          // Notify server signaling with our PeerJS ID in case Direct offer fired before PeerJS opened
+          if (pcRef.current?.localDescription) {
+            sendViewerOffer(
+              streamId,
+              viewerId,
+              { type: pcRef.current.localDescription.type, sdp: pcRef.current.localDescription.sdp },
+              undefined,
+              undefined,
+              assignedId
+            );
+          }
           const primaryTarget = initialHostPeerId || initialRoomPeerId || fallbackRoomPeerId;
           dialPeerTarget(peer, primaryTarget);
 
@@ -414,11 +425,15 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     const appendQueue: Uint8Array[] = [];
     let isAppending = false;
     let prevFrameUrl: string | null = null;
+    let mseFirstChunkAt = 0;
 
     const cleanupMse = () => {
       appendQueue.length = 0;
       isAppending = false;
       sourceBuffer = null;
+      if (videoRef.current) {
+        videoRef.current.onerror = null;
+      }
       if (mediaSource && mediaSource.readyState === 'open') {
         try { mediaSource.endOfStream(); } catch {}
       }
@@ -472,6 +487,12 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       videoEl.src = mseObjectUrl;
       videoEl.muted = true;
       setIsAudioMuted(true);
+      videoEl.onerror = () => {
+        if (!streamStartedRef.current && mediaSource === ms) {
+          cleanupMse();
+          relayMode = 'universal';
+        }
+      };
 
       ms.addEventListener('sourceopen', () => {
         if (isCancelled || mediaSource !== ms) return;
@@ -484,19 +505,21 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
             isAppending = false;
             if (isCancelled) return;
 
-            // Keep playback near live edge & trim old buffer
+            // Only seek to live edge AFTER video actually decoded a keyframe (readyState >= 2)
             const v = videoRef.current;
             if (v && sb.buffered.length > 0 && !sb.updating) {
               const end = sb.buffered.end(sb.buffered.length - 1);
               const start = sb.buffered.start(0);
-              if (end - v.currentTime > 3.2) {
-                try { v.currentTime = Math.max(start, end - 0.6); } catch {}
+              if (v.readyState >= 2) {
+                if (end - v.currentTime > 4.5) {
+                  try { v.currentTime = Math.max(start, end - 1.0); } catch {}
+                }
+                markStreamConnected('relay-mse');
+              } else if (v.currentTime < start) {
+                try { v.currentTime = start; } catch {}
               }
               if (v.paused) {
                 v.play().catch(() => {});
-              }
-              if (v.readyState >= 2) {
-                markStreamConnected('relay-mse');
               }
               if (v.currentTime - start > 18 && !sb.updating) {
                 try {
@@ -535,13 +558,21 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
     const startHttpsRelay = () => {
       if (isCancelled) return;
-      if (activeEngineRef.current === 'peerjs' || activeEngineRef.current === 'direct') {
+      if (
+        activeEngineRef.current === 'peerjs' ||
+        activeEngineRef.current === 'direct' ||
+        videoRef.current?.srcObject
+      ) {
         return;
       }
 
       const pollRelay = async () => {
         if (isCancelled) return;
-        if (activeEngineRef.current === 'peerjs' || activeEngineRef.current === 'direct') {
+        if (
+          activeEngineRef.current === 'peerjs' ||
+          activeEngineRef.current === 'direct' ||
+          videoRef.current?.srcObject
+        ) {
           cleanupMse();
           return;
         }
@@ -582,6 +613,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         if (res.reset || !mediaSource || (res.sessionId && res.sessionId !== relaySession)) {
           relaySession = res.sessionId || '';
           relayAfter = -1;
+          mseFirstChunkAt = 0;
           const ok = initMsePipeline(res.mimeType || 'video/webm;codecs=vp8,opus');
           if (!ok) {
             relayMode = 'universal';
@@ -594,6 +626,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         }
 
         if (Array.isArray(res.chunks) && res.chunks.length > 0) {
+          if (!mseFirstChunkAt) mseFirstChunkAt = Date.now();
           for (const ch of res.chunks) {
             if (ch.seq > relayAfter || res.reset) {
               appendQueue.push(base64ToUint8Array(ch.b64));
@@ -601,6 +634,19 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
             }
           }
           flushMseQueue();
+        }
+
+        // If MSE received chunks for >4.5s without decoding video, automatically fall back to universal frames
+        if (
+          mseFirstChunkAt > 0 &&
+          !streamStartedRef.current &&
+          Date.now() - mseFirstChunkAt > 4500 &&
+          (!videoRef.current || videoRef.current.readyState < 2)
+        ) {
+          cleanupMse();
+          relayMode = 'universal';
+          relayLoopTimer = setTimeout(pollRelay, 100);
+          return;
         }
 
         relayLoopTimer = setTimeout(pollRelay, 350);
@@ -748,15 +794,25 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         onLoadedData={() => {
           if (videoRef.current) {
             videoRef.current.play().catch(() => {});
-            if (activeEngineRef.current !== 'none' && videoRef.current.readyState >= 2) {
-              markStreamConnected(activeEngineRef.current);
+            if (videoRef.current.readyState >= 2) {
+              const source =
+                activeEngineRef.current !== 'none'
+                  ? activeEngineRef.current
+                  : videoRef.current.srcObject
+                  ? 'direct'
+                  : 'relay-mse';
+              markStreamConnected(source);
             }
           }
         }}
         onPlaying={() => {
-          if (activeEngineRef.current !== 'none') {
-            markStreamConnected(activeEngineRef.current);
-          }
+          const source =
+            activeEngineRef.current !== 'none'
+              ? activeEngineRef.current
+              : videoRef.current?.srcObject
+              ? 'direct'
+              : 'relay-mse';
+          markStreamConnected(source);
         }}
         className={`w-full h-full object-contain bg-black relative z-20 ${
           universalFrameUrl && activeEngineRef.current === 'relay-universal' ? 'hidden' : ''

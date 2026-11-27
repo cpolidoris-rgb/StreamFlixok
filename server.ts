@@ -396,6 +396,7 @@ interface ServerStudioBroadcast {
 interface ServerViewerSession {
   viewerId: string;
   viewerPeerId?: string;
+  peerCallNotified?: boolean;
   viewerOffer?: any;
   hostAnswer?: any;
   hostCandidates: any[];
@@ -410,6 +411,8 @@ interface RelayChunk {
   ts: number;
   hasCluster?: boolean;
   clusterOffset?: number;
+  startsWithEbml?: boolean;
+  isKeyframeReset?: boolean;
 }
 
 interface RelayStreamState {
@@ -614,7 +617,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, x-broadcast-id, x-relay-session, x-relay-seq, x-relay-mime'
+      'Content-Type, Authorization, x-broadcast-id, x-relay-session, x-relay-seq, x-relay-mime, x-relay-keyframe'
     );
     if (req.method === 'OPTIONS') {
       res.status(200).end();
@@ -738,7 +741,11 @@ async function startServer() {
     }
     const viewers = (sessions?.size || 0) + (relay?.relayViewers.size || 0);
     if (b) b.viewerCount = Math.max(1, viewers);
-    res.json({ success: true, viewersCount: viewers });
+    res.json({
+      success: true,
+      viewersCount: viewers,
+      needsUniversalFallback: Boolean(relay && now < relay.universalRequestedUntil),
+    });
   });
 
   app.post('/api/studio/stop', (req, res) => {
@@ -790,6 +797,7 @@ async function startServer() {
       const sessionId = String(req.headers['x-relay-session'] || '').trim();
       const seq = Number(req.headers['x-relay-seq'] || '0');
       const mimeType = String(req.headers['x-relay-mime'] || 'video/webm;codecs=vp8,opus');
+      const isKeyframeReset = String(req.headers['x-relay-keyframe'] || '') === '1';
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
 
       if (!broadcastId || !sessionId || !Number.isFinite(seq) || buf.length === 0) {
@@ -818,6 +826,9 @@ async function startServer() {
       state.updatedAt = now;
       state.mimeType = mimeType;
 
+      const startsWithEbml =
+        buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+
       if (seq === 0) {
         if (mimeType.includes('webm')) {
           const { initHeader, mediaPart } = splitWebmInitHeader(buf);
@@ -830,10 +841,20 @@ async function startServer() {
             ts: now,
             hasCluster: cOff !== -1,
             clusterOffset: cOff !== -1 ? cOff : 0,
+            startsWithEbml: false,
+            isKeyframeReset: true,
           });
         } else {
           state.initHeader = Buffer.from(buf);
-          state.chunks.push({ seq: 0, data: Buffer.from(buf), ts: now, hasCluster: true, clusterOffset: 0 });
+          state.chunks.push({
+            seq: 0,
+            data: Buffer.from(buf),
+            ts: now,
+            hasCluster: true,
+            clusterOffset: 0,
+            startsWithEbml: false,
+            isKeyframeReset: true,
+          });
         }
         state.latestSeq = 0;
       } else {
@@ -845,21 +866,22 @@ async function startServer() {
           ts: now,
           hasCluster: cOff !== -1,
           clusterOffset: cOff !== -1 ? cOff : 0,
+          startsWithEbml,
+          isKeyframeReset: isKeyframeReset || startsWithEbml,
         });
         if (seq > state.latestSeq) state.latestSeq = seq;
-        if (state.chunks.length > 60) {
-          // Keep at least from the most recent Cluster boundary (capped at 120 chunks max)
-          let latestClusterIdx = -1;
+        if (state.chunks.length > 50) {
+          let latestKeyframeIdx = -1;
           for (let i = state.chunks.length - 1; i >= 0; i--) {
-            if (state.chunks[i].hasCluster) {
-              latestClusterIdx = i;
+            if (state.chunks[i].isKeyframeReset || state.chunks[i].hasCluster) {
+              latestKeyframeIdx = i;
               break;
             }
           }
           const trimTarget =
-            latestClusterIdx !== -1 && state.chunks.length - latestClusterIdx <= 120
-              ? Math.min(state.chunks.length - 40, latestClusterIdx)
-              : state.chunks.length - 40;
+            latestKeyframeIdx !== -1 && state.chunks.length - latestKeyframeIdx <= 80
+              ? Math.min(state.chunks.length - 30, latestKeyframeIdx)
+              : state.chunks.length - 30;
           if (trimTarget > 0) {
             state.chunks.splice(0, trimTarget);
           }
@@ -945,22 +967,38 @@ async function startServer() {
 
     const needsReset = !clientSession || clientSession !== state.sessionId || after < 0;
     let selectedChunks: { seq: number; b64: string }[];
+    let sendInitB64: string | null = null;
     if (needsReset) {
-      // Align reset to the most recent WebM Cluster boundary so MSE never rejects partial SimpleBlocks
-      let clusterIdx = -1;
+      // Prefer the most recent self-contained keyframe reset chunk, falling back to latest Cluster boundary
+      let startIndex = -1;
       for (let i = state.chunks.length - 1; i >= 0; i--) {
-        if (state.chunks[i].hasCluster) {
-          clusterIdx = i;
-          // Prefer a cluster ~2-8 chunks back if we just passed one very recently, otherwise use latest cluster
-          if (state.chunks.length - 1 - i >= 2 || i === 0) {
+        if (state.chunks[i].isKeyframeReset) {
+          startIndex = i;
+          if (state.chunks.length - 1 - i >= 1 || i === 0) {
             break;
           }
         }
       }
-      const startIndex = clusterIdx !== -1 ? clusterIdx : Math.max(0, state.chunks.length - 8);
+      if (startIndex === -1) {
+        for (let i = state.chunks.length - 1; i >= 0; i--) {
+          if (state.chunks[i].hasCluster) {
+            startIndex = i;
+            if (state.chunks.length - 1 - i >= 2 || i === 0) {
+              break;
+            }
+          }
+        }
+      }
+      if (startIndex === -1) {
+        startIndex = Math.max(0, state.chunks.length - 8);
+      }
+      const firstChunk = state.chunks[startIndex];
+      const firstHasOwnEbml = Boolean(firstChunk?.startsWithEbml);
+      sendInitB64 = !firstHasOwnEbml && state.initHeader ? state.initHeader.toString('base64') : null;
+
       selectedChunks = state.chunks.slice(startIndex).map((c, idx) => {
         const buf =
-          idx === 0 && c.hasCluster && c.clusterOffset && c.clusterOffset > 0
+          idx === 0 && !c.startsWithEbml && c.hasCluster && c.clusterOffset && c.clusterOffset > 0
             ? c.data.subarray(c.clusterOffset)
             : c.data;
         return {
@@ -983,7 +1021,7 @@ async function startServer() {
       sessionId: state.sessionId,
       mimeType: state.mimeType,
       latestSeq: state.latestSeq,
-      initB64: needsReset && state.initHeader ? state.initHeader.toString('base64') : null,
+      initB64: sendInitB64,
       chunks: selectedChunks,
     });
   });
@@ -1017,6 +1055,21 @@ async function startServer() {
       return;
     }
     const existing = studioViewerSessions.get(broadcastId)?.get(viewerId);
+    if (existing && existing.viewerOffer?.sdp === offer?.sdp) {
+      if (typeof viewerPeerId === 'string' && viewerPeerId && viewerPeerId !== existing.viewerPeerId) {
+        existing.viewerPeerId = viewerPeerId;
+        existing.peerCallNotified = false;
+      }
+      if (Array.isArray(candidates)) {
+        for (const c of candidates) {
+          if (c) existing.viewerCandidates.push(c);
+        }
+      }
+      existing.lastSeen = Date.now();
+      res.json({ success: true });
+      return;
+    }
+
     const preservedViewerCandidates = existing?.viewerCandidates ? existing.viewerCandidates.slice() : [];
     if (Array.isArray(candidates)) {
       for (const c of candidates) {
@@ -1031,6 +1084,7 @@ async function startServer() {
     sessions.set(viewerId, {
       viewerId,
       viewerPeerId: typeof viewerPeerId === 'string' ? viewerPeerId : existing?.viewerPeerId,
+      peerCallNotified: false,
       viewerOffer: offer,
       hostAnswer: null,
       hostCandidates: [],
@@ -1053,7 +1107,11 @@ async function startServer() {
           sessions.delete(vId);
           continue;
         }
-        if (session.viewerOffer && !session.hostAnswer) {
+        const needsPeerCall = Boolean(session.viewerPeerId && !session.peerCallNotified);
+        if (session.viewerOffer && (!session.hostAnswer || needsPeerCall)) {
+          if (session.viewerPeerId) {
+            session.peerCallNotified = true;
+          }
           offers.push({
             viewerId: vId,
             viewerPeerId: session.viewerPeerId,

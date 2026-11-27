@@ -115,9 +115,9 @@ export async function sendStudioHeartbeat(
     }
   } catch {}
 
-  // 2. Global Cloud Discovery (throttled to every 15s to preserve all fields & avoid rate limit)
+  // 2. Global Cloud Discovery (throttled to every 30s to preserve quota & avoid rate limit)
   const now = Date.now();
-  if (now - lastGlobalPutAt >= 15000) {
+  if (now - lastGlobalPutAt >= 30000) {
     lastGlobalPutAt = now;
     try {
       const payload = {
@@ -179,8 +179,8 @@ export async function stopStudioBroadcast(broadcastId: string): Promise<boolean>
 
 async function fetchGlobalCloudBroadcast(force = false): Promise<StudioBroadcast | null> {
   const now = Date.now();
-  if (!force && now - lastGlobalGetAt < 6000) {
-    if (cachedGlobalBroadcast && (cachedGlobalBroadcast as any).lastSeen > now - 45000) {
+  if (!force && now - lastGlobalGetAt < 30000) {
+    if (cachedGlobalBroadcast && (cachedGlobalBroadcast as any).lastSeen > now - 60000) {
       return cachedGlobalBroadcast;
     }
     return null;
@@ -220,8 +220,8 @@ export async function getActiveStudioBroadcasts(): Promise<StudioBroadcast[]> {
     }
   } catch {}
 
-  // 2. Cloud discovery (merged, preserving local hostPeerId if present)
-  const cloud = await fetchGlobalCloudBroadcast(false);
+  // 2. Cloud discovery (only query externally when no local active broadcast exists)
+  const cloud = broadcastsMap.size === 0 ? await fetchGlobalCloudBroadcast(false) : null;
   if (cloud && cloud.id) {
     const existing = broadcastsMap.get(cloud.id);
     broadcastsMap.set(cloud.id, {
@@ -452,7 +452,8 @@ export async function pushRelayChunk(
   sessionId: string,
   seq: number,
   mimeType: string,
-  chunk: Blob
+  chunk: Blob,
+  isKeyframe = false
 ): Promise<{ ok: boolean; needsUniversalFallback?: boolean }> {
   try {
     const res = await fetch('/api/studio/relay/chunk', {
@@ -463,6 +464,7 @@ export async function pushRelayChunk(
         'X-Relay-Session': sessionId,
         'X-Relay-Seq': String(seq),
         'X-Relay-Mime': mimeType,
+        'X-Relay-Keyframe': isKeyframe ? '1' : '0',
       },
       body: chunk,
     });

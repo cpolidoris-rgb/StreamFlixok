@@ -148,7 +148,13 @@ export default function BroadcastStudio() {
     setLiveViewers(Math.max(1, count));
   };
 
+  const relayRotationTimerRef = useRef<any>(null);
+
   const stopRelayRecorder = () => {
+    if (relayRotationTimerRef.current) {
+      clearInterval(relayRotationTimerRef.current);
+      relayRotationTimerRef.current = null;
+    }
     if (relayRecorderRef.current) {
       try {
         if (relayRecorderRef.current.state !== 'inactive') {
@@ -159,18 +165,54 @@ export default function BroadcastStudio() {
     }
   };
 
+  const captureAndPushSnapshot = (targetBroadcastId: string) => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !videoEl.videoWidth) return;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => {
+            if (blob && relayBroadcastIdRef.current === targetBroadcastId) {
+              pushRelayFrame(targetBroadcastId, blob);
+            }
+          },
+          'image/jpeg',
+          0.72
+        );
+      }
+    } catch {}
+  };
+
   const startRelayRecorder = (targetBroadcastId: string, mediaStream: MediaStream) => {
     stopRelayRecorder();
     if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') return;
     if (!mediaStream || mediaStream.getTracks().length === 0) return;
 
-    const candidates = [
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=h264,opus',
-      'video/webm',
-      'video/mp4',
-    ];
+    const hasVideo = mediaStream.getVideoTracks().length > 0;
+    const hasAudio = mediaStream.getAudioTracks().length > 0;
+    const candidates = hasVideo && hasAudio
+      ? [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=h264,opus',
+          'video/webm',
+          'video/mp4',
+        ]
+      : hasVideo
+      ? [
+          'video/webm;codecs=vp8',
+          'video/webm;codecs=vp9',
+          'video/webm;codecs=h264',
+          'video/webm',
+          'video/mp4',
+        ]
+      : ['audio/webm;codecs=opus', 'audio/webm', 'video/webm'];
+
     const mimeType = candidates.find((m) => {
       try {
         return MediaRecorder.isTypeSupported(m);
@@ -179,31 +221,76 @@ export default function BroadcastStudio() {
       }
     }) || '';
 
-    try {
-      const recorder = new MediaRecorder(
-        mediaStream,
-        mimeType
-          ? { mimeType, videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
-          : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
-      );
-      const actualMime = recorder.mimeType || mimeType || 'video/webm';
-      const sessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      let seq = 0;
+    const sessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    let seq = 0;
 
-      recorder.ondataavailable = (ev) => {
-        if (!ev.data || ev.data.size === 0) return;
-        if (relayRecorderRef.current !== recorder) return;
-        const currentSeq = seq++;
-        pushRelayChunk(targetBroadcastId, sessionId, currentSeq, actualMime, ev.data).then((res) => {
-          if (res?.needsUniversalFallback) {
-            relayNeedsUniversalRef.current = Date.now() + 15000;
+    const spawnRecorder = (prevRecorder: MediaRecorder | null) => {
+      if (relayBroadcastIdRef.current !== targetBroadcastId) return;
+      try {
+        const recorder = new MediaRecorder(
+          mediaStream,
+          mimeType
+            ? { mimeType, videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+            : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+        );
+        const actualMime = recorder.mimeType || mimeType || 'video/webm';
+        let promoted = !prevRecorder;
+        if (promoted) {
+          relayRecorderRef.current = recorder;
+        }
+
+        let isFirstChunkOfThisRecorder = true;
+        recorder.ondataavailable = (ev) => {
+          if (!ev.data || ev.data.size === 0) return;
+          if (relayBroadcastIdRef.current !== targetBroadcastId) return;
+
+          if (!promoted) {
+            promoted = true;
+            relayRecorderRef.current = recorder;
+            if (prevRecorder) {
+              try {
+                if (prevRecorder.state !== 'inactive') prevRecorder.stop();
+              } catch {}
+            }
+          } else if (relayRecorderRef.current !== recorder) {
+            return;
           }
-        });
-      };
 
-      recorder.start(500);
-      relayRecorderRef.current = recorder;
-    } catch {}
+          const currentSeq = seq++;
+          const isKeyframe = isFirstChunkOfThisRecorder;
+          isFirstChunkOfThisRecorder = false;
+
+          pushRelayChunk(targetBroadcastId, sessionId, currentSeq, actualMime, ev.data, isKeyframe).then((res) => {
+            if (res?.needsUniversalFallback) {
+              const wasActive = Date.now() < relayNeedsUniversalRef.current;
+              relayNeedsUniversalRef.current = Date.now() + 15000;
+              if (!wasActive) {
+                captureAndPushSnapshot(targetBroadcastId);
+              }
+            }
+          });
+        };
+
+        recorder.start(500);
+        if (!prevRecorder) {
+          // Push an initial snapshot frame right away so mobile viewers have instant video even before chunks
+          setTimeout(() => {
+            if (relayBroadcastIdRef.current === targetBroadcastId) {
+              captureAndPushSnapshot(targetBroadcastId);
+            }
+          }, 300);
+        }
+      } catch {}
+    };
+
+    spawnRecorder(null);
+
+    // Every 4s start a fresh MediaRecorder so late-joining PCs/phones get a clean VP8 keyframe immediately
+    relayRotationTimerRef.current = setInterval(() => {
+      if (relayBroadcastIdRef.current !== targetBroadcastId) return;
+      if (mediaStream.getTracks().every((t) => t.readyState === 'ended')) return;
+      spawnRecorder(relayRecorderRef.current);
+    }, 4000);
   };
 
   const syncTracksToActivePeers = async (mediaStream: MediaStream) => {
@@ -970,26 +1057,7 @@ export default function BroadcastStudio() {
     const frameInterval = setInterval(() => {
       if (isCancelled) return;
       if (Date.now() > relayNeedsUniversalRef.current) return;
-      const videoEl = videoRef.current;
-      if (!videoEl || !videoEl.videoWidth) return;
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = 426;
-        canvas.height = 240;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob(
-            (blob) => {
-              if (blob && !isCancelled) {
-                pushRelayFrame(broadcastId, blob);
-              }
-            },
-            'image/jpeg',
-            0.7
-          );
-        }
-      } catch {}
+      captureAndPushSnapshot(broadcastId);
     }, 220);
 
     const handleBeforeUnload = () => {
@@ -1572,13 +1640,20 @@ export default function BroadcastStudio() {
                     {(() => {
                       const shareUrl =
                         typeof window !== 'undefined' && broadcastId
-                          ? `${window.location.origin.replace('https://ais-dev-', 'https://ais-pre-')}/stream/${broadcastId}`
+                          ? `${window.location.origin}/stream/${broadcastId}`
                           : '';
+                      const isPrivateDev =
+                        typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
                       return (
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 block">
                             Enlace para compartir con espectadores (otra PC / celular):
                           </span>
+                          {isPrivateDev && (
+                            <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 leading-relaxed">
+                              Estás en el editor privado (<code>ais-dev</code>). Para que un celular u otra PC externa pueda ver el vivo, abre <strong>/broadcast</strong> desde tu dominio público publicado (por ejemplo tu URL compartida o dominio propio).
+                            </p>
+                          )}
                           <div className="flex items-center gap-2">
                             <input
                               readOnly
@@ -1613,13 +1688,7 @@ export default function BroadcastStudio() {
                       </p>
                       <ul className="list-disc pl-4 text-zinc-300 text-[11px] space-y-1">
                         <li><strong>No abras el botón "Transmitir"</strong> en la otra PC (eso abriría otro estudio de emisión para una segunda cámara).</li>
-                        <li>Entra a la <strong>Página Principal (Home)</strong> de StreamFLIX donde verás tu canal en el bloque "En Vivo".</li>
-                        <li>O abre directamente el enlace público de tu transmisión: <code>/stream/{broadcastId}</code>.</li>
-                        {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
-                          <li className="text-amber-300">
-                            <strong>Importante para ver desde teléfonos o redes externas:</strong> si transmites desde el enlace público compartido (sin <code>ais-dev-</code>), tus espectadores tendrán conexión directa por servidor HTTPS además de P2P.
-                          </li>
-                        )}
+                        <li>Entra a la <strong>Página Principal (Home)</strong> de StreamFLIX en la misma URL pública donde transmites, o abre directamente <code>/stream/{broadcastId}</code>.</li>
                       </ul>
                     </div>
 
