@@ -46,6 +46,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
   const containerRef = useRef<HTMLDivElement | null>(null);
   const activeEngineRef = useRef<'none' | 'peerjs' | 'direct' | 'relay-mse' | 'relay-universal'>('none');
   const streamStartedRef = useRef(false);
+  const isAudioMutedRef = useRef<boolean>(muted);
+  const dialLatestHostRef = useRef<((targetHostId?: string) => void) | null>(null);
 
   const [connectionState, setConnectionState] = useState<
     'connecting' | 'connected' | 'waiting_host' | 'failed' | 'ended'
@@ -56,6 +58,10 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamStarted, setStreamStarted] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    isAudioMutedRef.current = isAudioMuted;
+  }, [isAudioMuted]);
 
   const markStreamConnected = (source: 'peerjs' | 'direct' | 'relay-mse' | 'relay-universal') => {
     if (activeEngineRef.current === 'none' || activeEngineRef.current === source) {
@@ -93,7 +99,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       videoEl.srcObject = remoteStream;
     }
 
-    const desiredMuted = muted;
+    const desiredMuted = streamStartedRef.current ? isAudioMutedRef.current : muted;
     videoEl.muted = desiredMuted;
     setIsAudioMuted(desiredMuted);
 
@@ -237,6 +243,12 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
               }
             }, 2200);
           }
+
+          dialLatestHostRef.current = (targetHostId?: string) => {
+            if (!isCancelled && targetHostId && peer.open && activeEngineRef.current !== 'direct' && activeEngineRef.current !== 'peerjs') {
+              dialPeerTarget(peer, targetHostId);
+            }
+          };
         });
 
         peer.on('error', (err: any) => {
@@ -426,6 +438,9 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     let isAppending = false;
     let prevFrameUrl: string | null = null;
     let mseFirstChunkAt = 0;
+    let mseResetRetries = 0;
+    let lastObservedVideoTime = -1;
+    let lastVideoAdvanceAt = 0;
 
     const cleanupMse = () => {
       appendQueue.length = 0;
@@ -444,8 +459,25 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       }
     };
 
+    const recoverOrFallbackMse = () => {
+      if (isCancelled) return;
+      cleanupMse();
+      if (mseResetRetries < 2) {
+        mseResetRetries += 1;
+        relaySession = '';
+        relayAfter = -1;
+        mseFirstChunkAt = 0;
+      } else {
+        relayMode = 'universal';
+      }
+    };
+
     const flushMseQueue = () => {
       if (isCancelled || isAppending || !sourceBuffer || sourceBuffer.updating || appendQueue.length === 0) {
+        return;
+      }
+      if (!mediaSource || mediaSource.readyState !== 'open') {
+        recoverOrFallbackMse();
         return;
       }
       const nextChunk = appendQueue.shift();
@@ -457,7 +489,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         sourceBuffer.appendBuffer(copy.buffer);
       } catch {
         isAppending = false;
-        relayMode = 'universal';
+        recoverOrFallbackMse();
       }
     };
 
@@ -485,12 +517,15 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       mseObjectUrl = URL.createObjectURL(ms);
       videoEl.srcObject = null;
       videoEl.src = mseObjectUrl;
-      videoEl.muted = true;
-      setIsAudioMuted(true);
+      if (!streamStartedRef.current) {
+        videoEl.muted = true;
+        setIsAudioMuted(true);
+      } else {
+        videoEl.muted = isAudioMutedRef.current;
+      }
       videoEl.onerror = () => {
-        if (!streamStartedRef.current && mediaSource === ms) {
-          cleanupMse();
-          relayMode = 'universal';
+        if (mediaSource === ms) {
+          recoverOrFallbackMse();
         }
       };
 
@@ -512,7 +547,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
               const start = sb.buffered.start(0);
               if (v.readyState >= 2) {
                 if (end - v.currentTime > 4.5) {
-                  try { v.currentTime = Math.max(start, end - 1.0); } catch {}
+                  try { v.currentTime = Math.max(start, end - 0.8); } catch {}
                 }
                 markStreamConnected('relay-mse');
               } else if (v.currentTime < start) {
@@ -536,20 +571,20 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
           sb.addEventListener('error', () => {
             isAppending = false;
-            if (!streamStartedRef.current) {
-              relayMode = 'universal';
+            if (mediaSource === ms) {
+              recoverOrFallbackMse();
             }
           });
 
           flushMseQueue();
         } catch {
-          relayMode = 'universal';
+          recoverOrFallbackMse();
         }
       });
 
       ms.addEventListener('error', () => {
-        if (!streamStartedRef.current) {
-          relayMode = 'universal';
+        if (mediaSource === ms) {
+          recoverOrFallbackMse();
         }
       });
 
@@ -614,6 +649,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
           relaySession = res.sessionId || '';
           relayAfter = -1;
           mseFirstChunkAt = 0;
+          lastObservedVideoTime = -1;
+          lastVideoAdvanceAt = Date.now();
           const ok = initMsePipeline(res.mimeType || 'video/webm;codecs=vp8,opus');
           if (!ok) {
             relayMode = 'universal';
@@ -634,6 +671,19 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
             }
           }
           flushMseQueue();
+        }
+
+        const v = videoRef.current;
+        if (v && streamStartedRef.current && activeEngineRef.current === 'relay-mse') {
+          if (v.currentTime !== lastObservedVideoTime) {
+            lastObservedVideoTime = v.currentTime;
+            lastVideoAdvanceAt = Date.now();
+            mseResetRetries = 0;
+          } else if (Date.now() - lastVideoAdvanceAt > 7500) {
+            recoverOrFallbackMse();
+            relayLoopTimer = setTimeout(pollRelay, 150);
+            return;
+          }
         }
 
         // If MSE received chunks for >4.5s without decoding video, automatically fall back to universal frames
@@ -709,6 +759,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       if (prevFrameUrl) {
         try { URL.revokeObjectURL(prevFrameUrl); } catch {}
       }
+      dialLatestHostRef.current = null;
       cleanupMse();
       if (bc) {
         try { bc.close(); } catch {}
@@ -730,6 +781,13 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       disconnectViewer(streamId, viewerId);
     };
   }, [streamId, retryNonce]);
+
+  // Dial newly discovered hostPeerId immediately when Firestore / discovery updates
+  useEffect(() => {
+    if (stream.hostPeerId) {
+      dialLatestHostRef.current?.(stream.hostPeerId);
+    }
+  }, [stream.hostPeerId]);
 
   // Automatic gentle reconnect when truly waiting for host (no active stream)
   useEffect(() => {

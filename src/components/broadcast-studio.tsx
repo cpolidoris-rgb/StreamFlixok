@@ -61,6 +61,7 @@ export default function BroadcastStudio() {
   const peerConnectionsRef = useRef<Map<string, { pc: RTCPeerConnection; unsubCandidates?: () => void; candInterval?: any; addCandidateDirect?: (c: any) => void }>>(new Map());
   const peerJsCallsRef = useRef<Map<string, { call: MediaConnection; conn?: DataConnection }>>(new Map());
   const processingViewersRef = useRef<Set<string>>(new Set());
+  const pendingPeerCallsRef = useRef<Set<string>>(new Set());
   const sessionPeerRef = useRef<Peer | null>(null);
   const roomPeerRef = useRef<Peer | null>(null);
   const hostPeerIdRef = useRef<string | undefined>(undefined);
@@ -157,6 +158,7 @@ export default function BroadcastStudio() {
     }
     if (relayRecorderRef.current) {
       try {
+        relayRecorderRef.current.onstop = null;
         if (relayRecorderRef.current.state !== 'inactive') {
           relayRecorderRef.current.stop();
         }
@@ -223,9 +225,11 @@ export default function BroadcastStudio() {
 
     const sessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     let seq = 0;
+    let initialFrameSent = false;
 
-    const spawnRecorder = (prevRecorder: MediaRecorder | null) => {
+    const spawnRecorder = () => {
       if (relayBroadcastIdRef.current !== targetBroadcastId) return;
+      if (mediaStream.getTracks().every((t) => t.readyState === 'ended')) return;
       try {
         const recorder = new MediaRecorder(
           mediaStream,
@@ -234,27 +238,12 @@ export default function BroadcastStudio() {
             : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
         );
         const actualMime = recorder.mimeType || mimeType || 'video/webm';
-        let promoted = !prevRecorder;
-        if (promoted) {
-          relayRecorderRef.current = recorder;
-        }
+        relayRecorderRef.current = recorder;
 
         let isFirstChunkOfThisRecorder = true;
         recorder.ondataavailable = (ev) => {
           if (!ev.data || ev.data.size === 0) return;
           if (relayBroadcastIdRef.current !== targetBroadcastId) return;
-
-          if (!promoted) {
-            promoted = true;
-            relayRecorderRef.current = recorder;
-            if (prevRecorder) {
-              try {
-                if (prevRecorder.state !== 'inactive') prevRecorder.stop();
-              } catch {}
-            }
-          } else if (relayRecorderRef.current !== recorder) {
-            return;
-          }
 
           const currentSeq = seq++;
           const isKeyframe = isFirstChunkOfThisRecorder;
@@ -271,8 +260,9 @@ export default function BroadcastStudio() {
           });
         };
 
-        recorder.start(500);
-        if (!prevRecorder) {
+        recorder.start(450);
+        if (!initialFrameSent) {
+          initialFrameSent = true;
           // Push an initial snapshot frame right away so mobile viewers have instant video even before chunks
           setTimeout(() => {
             if (relayBroadcastIdRef.current === targetBroadcastId) {
@@ -283,14 +273,28 @@ export default function BroadcastStudio() {
       } catch {}
     };
 
-    spawnRecorder(null);
+    spawnRecorder();
 
-    // Every 4s start a fresh MediaRecorder so late-joining PCs/phones get a clean VP8 keyframe immediately
+    // Every 6s cleanly flush current MediaRecorder and start a fresh one so late joiners get an immediate keyframe without corrupting WebM block boundaries
     relayRotationTimerRef.current = setInterval(() => {
       if (relayBroadcastIdRef.current !== targetBroadcastId) return;
       if (mediaStream.getTracks().every((t) => t.readyState === 'ended')) return;
-      spawnRecorder(relayRecorderRef.current);
-    }, 4000);
+      const cur = relayRecorderRef.current;
+      if (!cur || cur.state === 'inactive') {
+        spawnRecorder();
+        return;
+      }
+      cur.onstop = () => {
+        if (relayBroadcastIdRef.current === targetBroadcastId) {
+          spawnRecorder();
+        }
+      };
+      try {
+        cur.stop();
+      } catch {
+        spawnRecorder();
+      }
+    }, 6000);
   };
 
   const syncTracksToActivePeers = async (mediaStream: MediaStream) => {
@@ -642,12 +646,16 @@ export default function BroadcastStudio() {
           broadcastType: 'studio_webrtc',
           status: 'published',
           situation: 'live',
+          hostOrigin: currentOrigin,
           hostPeerId: sessionPeerId,
           roomPeerId,
+          lastHeartbeat: Date.now(),
           startedAt: serverTimestamp(),
           ownerId: user?.uid || 'studio-host',
           featured: true,
-        }, { merge: true }).catch(() => {});
+        }, { merge: true }).catch((err) => {
+          console.warn('Firestore studio sync skipped/failed:', err?.message || err);
+        });
       }
     } catch {}
 
@@ -803,6 +811,30 @@ export default function BroadcastStudio() {
       });
     };
 
+    const callViewerViaPeer = (viewerPeerId: string) => {
+      if (!viewerPeerId || !streamRef.current || !sessionPeerRef.current?.open) {
+        if (viewerPeerId) pendingPeerCallsRef.current.add(viewerPeerId);
+        return;
+      }
+      if (peerJsCallsRef.current.has(viewerPeerId)) return;
+      pendingPeerCallsRef.current.delete(viewerPeerId);
+      try {
+        const call = sessionPeerRef.current.call(viewerPeerId, streamRef.current);
+        if (call) {
+          peerJsCallsRef.current.set(viewerPeerId, { call });
+          updateLiveViewerCount();
+          call.on('close', () => {
+            peerJsCallsRef.current.delete(viewerPeerId);
+            updateLiveViewerCount();
+          });
+          call.on('error', () => {
+            peerJsCallsRef.current.delete(viewerPeerId);
+            updateLiveViewerCount();
+          });
+        }
+      } catch {}
+    };
+
     const initSessionPeer = () => {
       const targetId = hostPeerIdRef.current || `sf_host_${broadcastId}_${Date.now()}`;
       hostPeerIdRef.current = targetId;
@@ -810,6 +842,13 @@ export default function BroadcastStudio() {
         const peer = new Peer(targetId, { config: RTC_CONFIG, debug: 0 });
         sessionPeerRef.current = peer;
         attachPeerHandlers(peer);
+        peer.on('open', () => {
+          if (isCancelled) return;
+          const pending = Array.from(pendingPeerCallsRef.current);
+          for (const vpId of pending) {
+            callViewerViaPeer(vpId);
+          }
+        });
         peer.on('error', (err: any) => {
           if (isCancelled) return;
           if (err?.type === 'disconnected' || err?.type === 'network') {
@@ -849,7 +888,7 @@ export default function BroadcastStudio() {
       if (!isCancelled && !roomPeerRef.current) {
         tryClaimRoomPeer();
       }
-    }, 8000);
+    }, 3500);
 
     // --- ENGINE 2: DIRECT WEBRTC + SAME-ORIGIN HTTP / BROADCASTCHANNEL ---
     const handleNewViewerOffer = async (viewerId: string, offer: RTCSessionDescriptionInit) => {
@@ -1023,27 +1062,8 @@ export default function BroadcastStudio() {
       const offers = await pollBroadcasterOffers(broadcastId);
       for (const { viewerId, viewerPeerId, offer } of offers) {
         handleNewViewerOffer(viewerId, offer);
-        if (
-          viewerPeerId &&
-          streamRef.current &&
-          sessionPeerRef.current?.open &&
-          !peerJsCallsRef.current.has(viewerPeerId)
-        ) {
-          try {
-            const call = sessionPeerRef.current.call(viewerPeerId, streamRef.current);
-            if (call) {
-              peerJsCallsRef.current.set(viewerPeerId, { call });
-              updateLiveViewerCount();
-              call.on('close', () => {
-                peerJsCallsRef.current.delete(viewerPeerId);
-                updateLiveViewerCount();
-              });
-              call.on('error', () => {
-                peerJsCallsRef.current.delete(viewerPeerId);
-                updateLiveViewerCount();
-              });
-            }
-          } catch {}
+        if (viewerPeerId) {
+          callViewerViaPeer(viewerPeerId);
         }
       }
     }, 450);
@@ -1638,9 +1658,10 @@ export default function BroadcastStudio() {
 
                     {/* Copiar Link */}
                     {(() => {
+                      const hpParam = hostPeerIdRef.current ? `?hp=${encodeURIComponent(hostPeerIdRef.current)}` : '';
                       const shareUrl =
                         typeof window !== 'undefined' && broadcastId
-                          ? `${window.location.origin}/stream/${broadcastId}`
+                          ? `${window.location.origin}/stream/${broadcastId}${hpParam}`
                           : '';
                       const isPrivateDev =
                         typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');

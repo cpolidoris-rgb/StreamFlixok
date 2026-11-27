@@ -17,6 +17,7 @@ export interface StudioBroadcast extends Stream {
   hostOrigin?: string;
   hostPeerId?: string;
   roomPeerId?: string;
+  isSyntheticFallback?: boolean;
 }
 
 const GLOBAL_OBJECT_ID = 'ff808181a09d98f701a144f5e148736f';
@@ -310,6 +311,7 @@ export async function getStudioBroadcast(
       thumbnailUrl: '/studio-streamflix-hero.jpg',
       tags: ['En Vivo', 'Estudio', 'WebRTC'],
       viewerCount: 1,
+      isSyntheticFallback: true,
     };
   }
 

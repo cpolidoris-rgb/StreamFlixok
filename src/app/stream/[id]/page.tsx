@@ -1,6 +1,6 @@
 'use client';
 
-import { useParams } from 'next/navigation';
+import { useParams, useSearchParams } from 'next/navigation';
 import { Badge } from '@/components/ui/badge';
 import {
   Users,
@@ -77,8 +77,10 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     [firestore, streamId]
   );
   
+  const searchParams = useSearchParams();
+  const queryHostPeerId = searchParams.get('hp') || undefined;
   const { data: rawStream, isLoading: isStreamLoading } = useDoc<Stream>(streamRef);
-  const [studioStream, setStudioStream] = useState<Stream | null>(null);
+  const [studioStream, setStudioStream] = useState<(Stream & { isSyntheticFallback?: boolean }) | null>(null);
 
   useEffect(() => {
     if (!streamId) return;
@@ -104,10 +106,29 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   }, [streamId]);
 
   const stream = useMemo(() => {
-    if (studioStream) return enrichStream(studioStream);
-    if (rawStream) return enrichStream(rawStream);
-    return enrichStream(fallback);
-  }, [studioStream, rawStream, fallback]);
+    const activeStudio = studioStream && !studioStream.isSyntheticFallback ? studioStream : null;
+    let merged: Stream;
+    if (activeStudio && rawStream) {
+      merged = {
+        ...rawStream,
+        ...activeStudio,
+        hostPeerId: activeStudio.hostPeerId || rawStream.hostPeerId,
+        roomPeerId: activeStudio.roomPeerId || rawStream.roomPeerId,
+      };
+    } else if (activeStudio) {
+      merged = activeStudio;
+    } else if (rawStream) {
+      merged = rawStream;
+    } else if (studioStream) {
+      merged = studioStream;
+    } else {
+      merged = fallback;
+    }
+    if (queryHostPeerId && !merged.hostPeerId) {
+      merged = { ...merged, hostPeerId: queryHostPeerId };
+    }
+    return enrichStream(merged);
+  }, [studioStream, rawStream, fallback, queryHostPeerId]);
 
   // Si al entrar a la página este canal estaba en el mini player, cerramos la minipantalla
   useEffect(() => {
