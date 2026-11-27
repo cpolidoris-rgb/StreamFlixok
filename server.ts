@@ -395,6 +395,7 @@ interface ServerStudioBroadcast {
 
 interface ServerViewerSession {
   viewerId: string;
+  viewerPeerId?: string;
   viewerOffer?: any;
   hostAnswer?: any;
   hostCandidates: any[];
@@ -403,8 +404,50 @@ interface ServerViewerSession {
   lastSeen: number;
 }
 
+interface RelayChunk {
+  seq: number;
+  data: Buffer;
+  ts: number;
+  hasCluster?: boolean;
+  clusterOffset?: number;
+}
+
+interface RelayStreamState {
+  sessionId: string;
+  mimeType: string;
+  initHeader: Buffer | null;
+  chunks: RelayChunk[];
+  latestSeq: number;
+  updatedAt: number;
+  relayViewers: Map<string, number>;
+  universalRequestedUntil: number;
+  latestFrame: { seq: number; data: Buffer; ts: number } | null;
+  frameSeq: number;
+}
+
 const studioBroadcasts = new Map<string, ServerStudioBroadcast>();
 const studioViewerSessions = new Map<string, Map<string, ServerViewerSession>>();
+const studioRelayStreams = new Map<string, RelayStreamState>();
+
+function findWebmClusterOffset(buf: Buffer, startFrom = 0): number {
+  for (let i = startFrom; i <= buf.length - 4; i++) {
+    if (buf[i] === 0x1f && buf[i + 1] === 0x43 && buf[i + 2] === 0xb6 && buf[i + 3] === 0x75) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function splitWebmInitHeader(buf: Buffer): { initHeader: Buffer; mediaPart: Buffer | null } {
+  const clusterIdx = findWebmClusterOffset(buf, 4);
+  if (clusterIdx !== -1) {
+    return {
+      initHeader: buf.subarray(0, clusterIdx),
+      mediaPart: buf.subarray(clusterIdx),
+    };
+  }
+  return { initHeader: buf, mediaPart: null };
+}
 
 async function resolveChannelLive(
   channelKey: string,
@@ -569,7 +612,10 @@ async function startServer() {
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-broadcast-id, x-relay-session, x-relay-seq, x-relay-mime'
+    );
     if (req.method === 'OPTIONS') {
       res.status(200).end();
       return;
@@ -682,7 +728,15 @@ async function startServer() {
         }
       }
     }
-    const viewers = sessions?.size || 0;
+    const relay = studioRelayStreams.get(broadcastId);
+    if (relay) {
+      for (const [rvId, ts] of relay.relayViewers.entries()) {
+        if (now - ts > 15000) {
+          relay.relayViewers.delete(rvId);
+        }
+      }
+    }
+    const viewers = (sessions?.size || 0) + (relay?.relayViewers.size || 0);
     if (b) b.viewerCount = Math.max(1, viewers);
     res.json({ success: true, viewersCount: viewers });
   });
@@ -693,6 +747,7 @@ async function startServer() {
     if (broadcastId) {
       studioBroadcasts.delete(broadcastId);
       studioViewerSessions.delete(broadcastId);
+      studioRelayStreams.delete(broadcastId);
     }
     res.json({ success: true });
   });
@@ -704,6 +759,7 @@ async function startServer() {
       if (now - b.lastHeartbeat > 35000) {
         studioBroadcasts.delete(id);
         studioViewerSessions.delete(id);
+        studioRelayStreams.delete(id);
       }
     }
     res.json({ broadcasts: Array.from(studioBroadcasts.values()) });
@@ -716,6 +772,7 @@ async function startServer() {
     if (b && Date.now() - b.lastHeartbeat > 35000) {
       studioBroadcasts.delete(id);
       studioViewerSessions.delete(id);
+      studioRelayStreams.delete(id);
       res.json({ broadcast: null });
       return;
     }
@@ -723,6 +780,213 @@ async function startServer() {
   };
   app.get('/api/studio/stream', handleStudioBroadcastGet);
   app.get('/api/studio/broadcast', handleStudioBroadcastGet);
+
+  // HTTP Live Media Relay (works on 4G/5G phones & firewalled networks when UDP P2P is blocked)
+  app.post(
+    '/api/studio/relay/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '3mb' }),
+    (req, res) => {
+      const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
+      const sessionId = String(req.headers['x-relay-session'] || '').trim();
+      const seq = Number(req.headers['x-relay-seq'] || '0');
+      const mimeType = String(req.headers['x-relay-mime'] || 'video/webm;codecs=vp8,opus');
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+      if (!broadcastId || !sessionId || !Number.isFinite(seq) || buf.length === 0) {
+        res.status(400).json({ ok: false });
+        return;
+      }
+
+      const now = Date.now();
+      let state = studioRelayStreams.get(broadcastId);
+      if (!state || state.sessionId !== sessionId) {
+        state = {
+          sessionId,
+          mimeType,
+          initHeader: null,
+          chunks: [],
+          latestSeq: -1,
+          updatedAt: now,
+          relayViewers: state?.relayViewers || new Map(),
+          universalRequestedUntil: state?.universalRequestedUntil || 0,
+          latestFrame: state?.latestFrame || null,
+          frameSeq: state?.frameSeq || 0,
+        };
+        studioRelayStreams.set(broadcastId, state);
+      }
+
+      state.updatedAt = now;
+      state.mimeType = mimeType;
+
+      if (seq === 0) {
+        if (mimeType.includes('webm')) {
+          const { initHeader, mediaPart } = splitWebmInitHeader(buf);
+          state.initHeader = Buffer.from(initHeader);
+          const clusterBuf = mediaPart && mediaPart.length > 0 ? Buffer.from(mediaPart) : Buffer.from(buf);
+          const cOff = findWebmClusterOffset(clusterBuf, 0);
+          state.chunks.push({
+            seq: 0,
+            data: clusterBuf,
+            ts: now,
+            hasCluster: cOff !== -1,
+            clusterOffset: cOff !== -1 ? cOff : 0,
+          });
+        } else {
+          state.initHeader = Buffer.from(buf);
+          state.chunks.push({ seq: 0, data: Buffer.from(buf), ts: now, hasCluster: true, clusterOffset: 0 });
+        }
+        state.latestSeq = 0;
+      } else {
+        const chunkCopy = Buffer.from(buf);
+        const cOff = mimeType.includes('webm') ? findWebmClusterOffset(chunkCopy, 0) : 0;
+        state.chunks.push({
+          seq,
+          data: chunkCopy,
+          ts: now,
+          hasCluster: cOff !== -1,
+          clusterOffset: cOff !== -1 ? cOff : 0,
+        });
+        if (seq > state.latestSeq) state.latestSeq = seq;
+        if (state.chunks.length > 60) {
+          // Keep at least from the most recent Cluster boundary (capped at 120 chunks max)
+          let latestClusterIdx = -1;
+          for (let i = state.chunks.length - 1; i >= 0; i--) {
+            if (state.chunks[i].hasCluster) {
+              latestClusterIdx = i;
+              break;
+            }
+          }
+          const trimTarget =
+            latestClusterIdx !== -1 && state.chunks.length - latestClusterIdx <= 120
+              ? Math.min(state.chunks.length - 40, latestClusterIdx)
+              : state.chunks.length - 40;
+          if (trimTarget > 0) {
+            state.chunks.splice(0, trimTarget);
+          }
+        }
+      }
+
+      const b = studioBroadcasts.get(broadcastId);
+      if (b) {
+        b.lastHeartbeat = now;
+      }
+
+      res.json({
+        ok: true,
+        needsUniversalFallback: now < state.universalRequestedUntil,
+      });
+    }
+  );
+
+  app.post(
+    '/api/studio/relay/frame',
+    express.raw({ type: ['image/jpeg', 'application/octet-stream'], limit: '1mb' }),
+    (req, res) => {
+      const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!broadcastId || buf.length === 0) {
+        res.status(400).json({ ok: false });
+        return;
+      }
+      const now = Date.now();
+      let state = studioRelayStreams.get(broadcastId);
+      if (!state) {
+        state = {
+          sessionId: 'frame_' + now,
+          mimeType: 'image/jpeg',
+          initHeader: null,
+          chunks: [],
+          latestSeq: -1,
+          updatedAt: now,
+          relayViewers: new Map(),
+          universalRequestedUntil: now + 15000,
+          latestFrame: null,
+          frameSeq: 0,
+        };
+        studioRelayStreams.set(broadcastId, state);
+      }
+      state.frameSeq += 1;
+      state.latestFrame = { seq: state.frameSeq, data: Buffer.from(buf), ts: now };
+      state.updatedAt = now;
+      res.json({ ok: true });
+    }
+  );
+
+  app.get('/api/studio/relay/chunks', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const broadcastId = String(req.query.id || '').trim();
+    const viewerId = String(req.query.viewerId || '').trim();
+    const clientSession = String(req.query.session || '');
+    const after = Number(req.query.after ?? -1);
+    const mode = String(req.query.mode || 'mse');
+
+    const state = studioRelayStreams.get(broadcastId);
+    const now = Date.now();
+    if (!state || now - state.updatedAt > 20000) {
+      res.json({ active: false });
+      return;
+    }
+
+    if (viewerId) {
+      state.relayViewers.set(viewerId, now);
+    }
+
+    if (mode === 'universal') {
+      state.universalRequestedUntil = now + 15000;
+      const f = state.latestFrame;
+      res.json({
+        active: true,
+        sessionId: state.sessionId,
+        frameSeq: f?.seq || 0,
+        frameB64: f && now - f.ts < 8000 ? f.data.toString('base64') : null,
+      });
+      return;
+    }
+
+    const needsReset = !clientSession || clientSession !== state.sessionId || after < 0;
+    let selectedChunks: { seq: number; b64: string }[];
+    if (needsReset) {
+      // Align reset to the most recent WebM Cluster boundary so MSE never rejects partial SimpleBlocks
+      let clusterIdx = -1;
+      for (let i = state.chunks.length - 1; i >= 0; i--) {
+        if (state.chunks[i].hasCluster) {
+          clusterIdx = i;
+          // Prefer a cluster ~2-8 chunks back if we just passed one very recently, otherwise use latest cluster
+          if (state.chunks.length - 1 - i >= 2 || i === 0) {
+            break;
+          }
+        }
+      }
+      const startIndex = clusterIdx !== -1 ? clusterIdx : Math.max(0, state.chunks.length - 8);
+      selectedChunks = state.chunks.slice(startIndex).map((c, idx) => {
+        const buf =
+          idx === 0 && c.hasCluster && c.clusterOffset && c.clusterOffset > 0
+            ? c.data.subarray(c.clusterOffset)
+            : c.data;
+        return {
+          seq: c.seq,
+          b64: buf.toString('base64'),
+        };
+      });
+    } else {
+      selectedChunks = state.chunks
+        .filter((c) => c.seq > after)
+        .map((c) => ({
+          seq: c.seq,
+          b64: c.data.toString('base64'),
+        }));
+    }
+
+    res.json({
+      active: true,
+      reset: needsReset,
+      sessionId: state.sessionId,
+      mimeType: state.mimeType,
+      latestSeq: state.latestSeq,
+      initB64: needsReset && state.initHeader ? state.initHeader.toString('base64') : null,
+      chunks: selectedChunks,
+    });
+  });
 
   const getOrCreateSession = (broadcastId: string, viewerId: string): ServerViewerSession => {
     let sessions = studioViewerSessions.get(broadcastId);
@@ -747,7 +1011,7 @@ async function startServer() {
   };
 
   app.post('/api/webrtc/viewer-offer', (req, res) => {
-    const { broadcastId, viewerId, offer, candidates } = req.body || {};
+    const { broadcastId, viewerId, viewerPeerId, offer, candidates } = req.body || {};
     if (typeof broadcastId !== 'string' || typeof viewerId !== 'string' || !offer) {
       res.status(400).json({ success: false, error: 'Invalid offer payload' });
       return;
@@ -766,6 +1030,7 @@ async function startServer() {
     }
     sessions.set(viewerId, {
       viewerId,
+      viewerPeerId: typeof viewerPeerId === 'string' ? viewerPeerId : existing?.viewerPeerId,
       viewerOffer: offer,
       hostAnswer: null,
       hostCandidates: [],
@@ -789,7 +1054,11 @@ async function startServer() {
           continue;
         }
         if (session.viewerOffer && !session.hostAnswer) {
-          offers.push({ viewerId: vId, offer: session.viewerOffer });
+          offers.push({
+            viewerId: vId,
+            viewerPeerId: session.viewerPeerId,
+            offer: session.viewerOffer,
+          });
         }
       }
     }

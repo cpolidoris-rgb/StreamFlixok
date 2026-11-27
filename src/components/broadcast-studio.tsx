@@ -41,6 +41,8 @@ import {
   sendHostAnswer,
   sendCandidate,
   getCandidates,
+  pushRelayChunk,
+  pushRelayFrame,
 } from '@/lib/studio-service';
 
 export default function BroadcastStudio() {
@@ -63,6 +65,9 @@ export default function BroadcastStudio() {
   const roomPeerRef = useRef<Peer | null>(null);
   const hostPeerIdRef = useRef<string | undefined>(undefined);
   const roomPeerIdRef = useRef<string | undefined>(undefined);
+  const relayRecorderRef = useRef<MediaRecorder | null>(null);
+  const relayNeedsUniversalRef = useRef<number>(0);
+  const relayBroadcastIdRef = useRef<string | null>(null);
 
   const [isMediaReady, setIsMediaReady] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -143,6 +148,64 @@ export default function BroadcastStudio() {
     setLiveViewers(Math.max(1, count));
   };
 
+  const stopRelayRecorder = () => {
+    if (relayRecorderRef.current) {
+      try {
+        if (relayRecorderRef.current.state !== 'inactive') {
+          relayRecorderRef.current.stop();
+        }
+      } catch {}
+      relayRecorderRef.current = null;
+    }
+  };
+
+  const startRelayRecorder = (targetBroadcastId: string, mediaStream: MediaStream) => {
+    stopRelayRecorder();
+    if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') return;
+    if (!mediaStream || mediaStream.getTracks().length === 0) return;
+
+    const candidates = [
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=h264,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    const mimeType = candidates.find((m) => {
+      try {
+        return MediaRecorder.isTypeSupported(m);
+      } catch {
+        return false;
+      }
+    }) || '';
+
+    try {
+      const recorder = new MediaRecorder(
+        mediaStream,
+        mimeType
+          ? { mimeType, videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+          : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+      );
+      const actualMime = recorder.mimeType || mimeType || 'video/webm';
+      const sessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      let seq = 0;
+
+      recorder.ondataavailable = (ev) => {
+        if (!ev.data || ev.data.size === 0) return;
+        if (relayRecorderRef.current !== recorder) return;
+        const currentSeq = seq++;
+        pushRelayChunk(targetBroadcastId, sessionId, currentSeq, actualMime, ev.data).then((res) => {
+          if (res?.needsUniversalFallback) {
+            relayNeedsUniversalRef.current = Date.now() + 15000;
+          }
+        });
+      };
+
+      recorder.start(500);
+      relayRecorderRef.current = recorder;
+    } catch {}
+  };
+
   const syncTracksToActivePeers = async (mediaStream: MediaStream) => {
     const newVideoTrack = mediaStream.getVideoTracks()[0] || null;
     const newAudioTrack = mediaStream.getAudioTracks()[0] || null;
@@ -177,6 +240,10 @@ export default function BroadcastStudio() {
     }
     for (const entry of peerJsCallsRef.current.values()) {
       await updatePc(entry.call?.peerConnection);
+    }
+
+    if (relayBroadcastIdRef.current) {
+      startRelayRecorder(relayBroadcastIdRef.current, mediaStream);
     }
   };
 
@@ -867,12 +934,66 @@ export default function BroadcastStudio() {
     const pollInterval = setInterval(async () => {
       if (isCancelled) return;
       const offers = await pollBroadcasterOffers(broadcastId);
-      for (const { viewerId, offer } of offers) {
+      for (const { viewerId, viewerPeerId, offer } of offers) {
         handleNewViewerOffer(viewerId, offer);
+        if (
+          viewerPeerId &&
+          streamRef.current &&
+          sessionPeerRef.current?.open &&
+          !peerJsCallsRef.current.has(viewerPeerId)
+        ) {
+          try {
+            const call = sessionPeerRef.current.call(viewerPeerId, streamRef.current);
+            if (call) {
+              peerJsCallsRef.current.set(viewerPeerId, { call });
+              updateLiveViewerCount();
+              call.on('close', () => {
+                peerJsCallsRef.current.delete(viewerPeerId);
+                updateLiveViewerCount();
+              });
+              call.on('error', () => {
+                peerJsCallsRef.current.delete(viewerPeerId);
+                updateLiveViewerCount();
+              });
+            }
+          } catch {}
+        }
       }
     }, 450);
 
+    // --- ENGINE 3: HTTPS LIVE MEDIA RELAY (Works across 4G/5G phones & firewalled PCs) ---
+    relayBroadcastIdRef.current = broadcastId;
+    if (streamRef.current) {
+      startRelayRecorder(broadcastId, streamRef.current);
+    }
+
+    const frameInterval = setInterval(() => {
+      if (isCancelled) return;
+      if (Date.now() > relayNeedsUniversalRef.current) return;
+      const videoEl = videoRef.current;
+      if (!videoEl || !videoEl.videoWidth) return;
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 426;
+        canvas.height = 240;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(
+            (blob) => {
+              if (blob && !isCancelled) {
+                pushRelayFrame(broadcastId, blob);
+              }
+            },
+            'image/jpeg',
+            0.7
+          );
+        }
+      } catch {}
+    }, 220);
+
     const handleBeforeUnload = () => {
+      stopRelayRecorder();
       try {
         sessionPeerRef.current?.destroy();
         roomPeerRef.current?.destroy();
@@ -888,6 +1009,9 @@ export default function BroadcastStudio() {
 
     return () => {
       isCancelled = true;
+      relayBroadcastIdRef.current = null;
+      stopRelayRecorder();
+      clearInterval(frameInterval);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       clearInterval(pollInterval);
       clearInterval(roomRetryInterval);
@@ -916,6 +1040,9 @@ export default function BroadcastStudio() {
 
   // End Live Broadcast
   const handleStopBroadcast = async () => {
+    relayBroadcastIdRef.current = null;
+    stopRelayRecorder();
+
     peerConnectionsRef.current.forEach((entry) => {
       if (entry.candInterval) clearInterval(entry.candInterval);
       entry.pc.close();
@@ -1488,6 +1615,11 @@ export default function BroadcastStudio() {
                         <li><strong>No abras el botón "Transmitir"</strong> en la otra PC (eso abriría otro estudio de emisión para una segunda cámara).</li>
                         <li>Entra a la <strong>Página Principal (Home)</strong> de StreamFLIX donde verás tu canal en el bloque "En Vivo".</li>
                         <li>O abre directamente el enlace público de tu transmisión: <code>/stream/{broadcastId}</code>.</li>
+                        {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
+                          <li className="text-amber-300">
+                            <strong>Importante para ver desde teléfonos o redes externas:</strong> si transmites desde el enlace público compartido (sin <code>ais-dev-</code>), tus espectadores tendrán conexión directa por servidor HTTPS además de P2P.
+                          </li>
+                        )}
                       </ul>
                     </div>
 

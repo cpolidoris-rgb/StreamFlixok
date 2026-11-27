@@ -322,14 +322,15 @@ export async function sendViewerOffer(
   viewerId: string,
   offer: RTCSessionDescriptionInit,
   hostOrigin?: string,
-  candidates?: RTCIceCandidateInit[]
+  candidates?: RTCIceCandidateInit[],
+  viewerPeerId?: string
 ): Promise<boolean> {
   const baseUrl = resolveSameOriginBase(hostOrigin);
   try {
     const res = await fetch(`${baseUrl}/api/webrtc/viewer-offer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ broadcastId, viewerId, offer, candidates }),
+      body: JSON.stringify({ broadcastId, viewerId, viewerPeerId, offer, candidates }),
     });
     return res.ok;
   } catch {
@@ -358,7 +359,7 @@ export async function pollViewerAnswer(
 
 export async function pollBroadcasterOffers(
   broadcastId: string
-): Promise<Array<{ viewerId: string; offer: RTCSessionDescriptionInit }>> {
+): Promise<Array<{ viewerId: string; viewerPeerId?: string; offer: RTCSessionDescriptionInit }>> {
   try {
     const res = await fetch(
       `/api/webrtc/broadcaster-poll?broadcastId=${encodeURIComponent(broadcastId)}`,
@@ -444,3 +445,75 @@ export async function disconnectViewer(
     });
   } catch {}
 }
+
+// HTTPS Live Media Relay Client APIs (works on phones 4G/5G & behind strict firewalls)
+export async function pushRelayChunk(
+  broadcastId: string,
+  sessionId: string,
+  seq: number,
+  mimeType: string,
+  chunk: Blob
+): Promise<{ ok: boolean; needsUniversalFallback?: boolean }> {
+  try {
+    const res = await fetch('/api/studio/relay/chunk', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Broadcast-Id': broadcastId,
+        'X-Relay-Session': sessionId,
+        'X-Relay-Seq': String(seq),
+        'X-Relay-Mime': mimeType,
+      },
+      body: chunk,
+    });
+    if (!res.ok) return { ok: false };
+    return await res.json();
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function pushRelayFrame(broadcastId: string, frameBlob: Blob): Promise<void> {
+  try {
+    await fetch('/api/studio/relay/frame', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Broadcast-Id': broadcastId,
+      },
+      body: frameBlob,
+    });
+  } catch {}
+}
+
+export interface RelayChunksResponse {
+  active: boolean;
+  reset?: boolean;
+  sessionId?: string;
+  mimeType?: string;
+  latestSeq?: number;
+  initB64?: string | null;
+  chunks?: Array<{ seq: number; b64: string }>;
+  frameSeq?: number;
+  frameB64?: string | null;
+}
+
+export async function fetchRelayChunks(
+  broadcastId: string,
+  viewerId: string,
+  session: string,
+  after: number,
+  mode: 'mse' | 'universal' = 'mse'
+): Promise<RelayChunksResponse | null> {
+  try {
+    const res = await fetch(
+      `/api/studio/relay/chunks?id=${encodeURIComponent(broadcastId)}&viewerId=${encodeURIComponent(viewerId)}&session=${encodeURIComponent(session)}&after=${after}&mode=${mode}`,
+      { cache: 'no-store' }
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
