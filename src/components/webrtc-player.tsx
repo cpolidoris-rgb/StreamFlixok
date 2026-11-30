@@ -81,8 +81,10 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
   const attachRemoteMediaStream = async (
     remoteStream: MediaStream,
-    source: 'peerjs' | 'direct'
+    source: 'peerjs' | 'direct',
+    isIceConnected = false
   ) => {
+    if (!isIceConnected) return;
     if (
       activeEngineRef.current !== 'none' &&
       activeEngineRef.current !== source &&
@@ -91,11 +93,11 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     ) {
       return;
     }
-    // If relay was running and true P2P WebRTC just succeeded, upgrade smoothly to P2P
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
     if (videoEl.srcObject !== remoteStream) {
+      videoEl.removeAttribute('src');
       videoEl.srcObject = remoteStream;
     }
 
@@ -106,7 +108,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     try {
       await videoEl.play();
       activeEngineRef.current = source;
-      if (videoEl.readyState >= 2 || source === 'peerjs') {
+      if (videoEl.readyState >= 2 || remoteStream.getVideoTracks().length === 0) {
         markStreamConnected(source);
       }
     } catch {
@@ -115,7 +117,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         setIsAudioMuted(true);
         await videoEl.play();
         activeEngineRef.current = source;
-        if (videoEl.readyState >= 2 || source === 'peerjs') {
+        if (videoEl.readyState >= 2 || remoteStream.getVideoTracks().length === 0) {
           markStreamConnected(source);
         }
       } catch {}
@@ -203,12 +205,40 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
             incomingCall.answer();
           } catch {}
 
+          let peerStreamRef: MediaStream | null = null;
+          let peerAttached = false;
+
+          const tryAttachPeerStream = () => {
+            if (isCancelled || peerAttached || !peerStreamRef || peerStreamRef.getTracks().length === 0) return;
+            const ice = incomingCall.peerConnection?.iceConnectionState;
+            const conn = incomingCall.peerConnection?.connectionState;
+            if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+              peerAttached = true;
+              cleanupMse();
+              attachRemoteMediaStream(peerStreamRef, 'peerjs', true);
+            }
+          };
+
+          const peerIceCheck = setInterval(() => {
+            if (isCancelled || peerAttached || activeMediaCall !== incomingCall) {
+              clearInterval(peerIceCheck);
+              return;
+            }
+            tryAttachPeerStream();
+          }, 250);
+
           incomingCall.on('stream', (remoteStream) => {
             if (isCancelled) return;
-            attachRemoteMediaStream(remoteStream, 'peerjs');
+            peerStreamRef = remoteStream;
+            if (incomingCall.peerConnection) {
+              incomingCall.peerConnection.addEventListener('iceconnectionstatechange', tryAttachPeerStream);
+              incomingCall.peerConnection.addEventListener('connectionstatechange', tryAttachPeerStream);
+            }
+            tryAttachPeerStream();
           });
 
           incomingCall.on('close', () => {
+            clearInterval(peerIceCheck);
             if (!isCancelled && activeEngineRef.current === 'peerjs') {
               activeEngineRef.current = 'none';
               streamStartedRef.current = false;
@@ -271,21 +301,32 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         pc.addTransceiver('video', { direction: 'recvonly' });
         pc.addTransceiver('audio', { direction: 'recvonly' });
 
+        let directAttached = false;
+        const tryAttachDirect = () => {
+          if (isCancelled || directAttached || activeEngineRef.current === 'peerjs') return;
+          if (directRemoteStream.getTracks().length === 0) return;
+          const iceState = pc.iceConnectionState;
+          const connState = pc.connectionState;
+          if (iceState === 'connected' || iceState === 'completed' || connState === 'connected') {
+            directAttached = true;
+            cleanupMse();
+            attachRemoteMediaStream(directRemoteStream, 'direct', true);
+          }
+        };
+
         pc.ontrack = (event) => {
           if (isCancelled || activeEngineRef.current === 'peerjs') return;
           if (!directRemoteStream.getTracks().some((t) => t.id === event.track.id)) {
             directRemoteStream.addTrack(event.track);
           }
-          attachRemoteMediaStream(directRemoteStream, 'direct');
+          tryAttachDirect();
         };
 
         pc.oniceconnectionstatechange = () => {
           if (isCancelled || activeEngineRef.current === 'peerjs') return;
           const iceState = pc.iceConnectionState;
           if (iceState === 'connected' || iceState === 'completed') {
-            if (directRemoteStream.getTracks().length > 0) {
-              markStreamConnected('direct');
-            }
+            tryAttachDirect();
           } else if (iceState === 'failed') {
             if (activeEngineRef.current === 'direct') {
               activeEngineRef.current = 'none';
@@ -297,9 +338,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
           if (isCancelled || activeEngineRef.current === 'peerjs') return;
           const state = pc.connectionState;
           if (state === 'connected') {
-            if (directRemoteStream.getTracks().length > 0) {
-              markStreamConnected('direct');
-            }
+            tryAttachDirect();
           }
         };
 
@@ -594,9 +633,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     const startHttpsRelay = () => {
       if (isCancelled) return;
       if (
-        activeEngineRef.current === 'peerjs' ||
-        activeEngineRef.current === 'direct' ||
-        videoRef.current?.srcObject
+        streamStartedRef.current &&
+        (activeEngineRef.current === 'peerjs' || activeEngineRef.current === 'direct')
       ) {
         return;
       }
@@ -604,9 +642,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       const pollRelay = async () => {
         if (isCancelled) return;
         if (
-          activeEngineRef.current === 'peerjs' ||
-          activeEngineRef.current === 'direct' ||
-          videoRef.current?.srcObject
+          streamStartedRef.current &&
+          (activeEngineRef.current === 'peerjs' || activeEngineRef.current === 'direct')
         ) {
           cleanupMse();
           return;
@@ -721,12 +758,12 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       startPeerJsEngine(knownHostPeerId, knownRoomPeerId);
       initDirectEngine();
 
-      // Engage HTTPS Live Media Relay automatically if WebRTC P2P hasn't connected in 2.2s
+      // Engage HTTPS Live Media Relay automatically if WebRTC P2P hasn't connected in 1.5s
       relayStartTimer = setTimeout(() => {
         if (!isCancelled && !streamStartedRef.current) {
           startHttpsRelay();
         }
-      }, 2200);
+      }, 1500);
 
       discoveryInterval = setInterval(async () => {
         if (isCancelled || streamStartedRef.current) return;
@@ -742,10 +779,10 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     bootstrapConnections();
 
     waitTimeout = setTimeout(() => {
-      if (!isCancelled && !streamStartedRef.current) {
+      if (!isCancelled && !streamStartedRef.current && (!mseFirstChunkAt || Date.now() - mseFirstChunkAt > 5000)) {
         setConnectionState((prev) => (prev === 'connecting' ? 'waiting_host' : prev));
       }
-    }, 12000);
+    }, 14000);
 
     return () => {
       isCancelled = true;

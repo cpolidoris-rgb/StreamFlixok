@@ -231,12 +231,17 @@ export default function BroadcastStudio() {
       if (relayBroadcastIdRef.current !== targetBroadcastId) return;
       if (mediaStream.getTracks().every((t) => t.readyState === 'ended')) return;
       try {
-        const recorder = new MediaRecorder(
-          mediaStream,
-          mimeType
-            ? { mimeType, videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
-            : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
-        );
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(
+            mediaStream,
+            mimeType
+              ? { mimeType, videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+              : { videoBitsPerSecond: 750000, audioBitsPerSecond: 64000 }
+          );
+        } catch {
+          recorder = new MediaRecorder(mediaStream);
+        }
         const actualMime = recorder.mimeType || mimeType || 'video/webm';
         relayRecorderRef.current = recorder;
 

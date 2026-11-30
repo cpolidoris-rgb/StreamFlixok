@@ -833,17 +833,19 @@ async function startServer() {
         if (mimeType.includes('webm')) {
           const { initHeader, mediaPart } = splitWebmInitHeader(buf);
           state.initHeader = Buffer.from(initHeader);
-          const clusterBuf = mediaPart && mediaPart.length > 0 ? Buffer.from(mediaPart) : Buffer.from(buf);
-          const cOff = findWebmClusterOffset(clusterBuf, 0);
-          state.chunks.push({
-            seq: 0,
-            data: clusterBuf,
-            ts: now,
-            hasCluster: cOff !== -1,
-            clusterOffset: cOff !== -1 ? cOff : 0,
-            startsWithEbml: false,
-            isKeyframeReset: true,
-          });
+          if (mediaPart && mediaPart.length > 0) {
+            const clusterBuf = Buffer.from(mediaPart);
+            const cOff = findWebmClusterOffset(clusterBuf, 0);
+            state.chunks.push({
+              seq: 0,
+              data: clusterBuf,
+              ts: now,
+              hasCluster: cOff !== -1,
+              clusterOffset: cOff !== -1 ? cOff : 0,
+              startsWithEbml: false,
+              isKeyframeReset: true,
+            });
+          }
         } else {
           state.initHeader = Buffer.from(buf);
           state.chunks.push({
@@ -969,6 +971,18 @@ async function startServer() {
     let selectedChunks: { seq: number; b64: string }[];
     let sendInitB64: string | null = null;
     if (needsReset) {
+      if (state.chunks.length === 0) {
+        res.json({
+          active: true,
+          reset: false,
+          sessionId: state.sessionId,
+          mimeType: state.mimeType,
+          latestSeq: state.latestSeq,
+          initB64: null,
+          chunks: [],
+        });
+        return;
+      }
       // Prefer the most recent self-contained keyframe reset chunk, falling back to latest Cluster boundary
       let startIndex = -1;
       for (let i = state.chunks.length - 1; i >= 0; i--) {
