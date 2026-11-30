@@ -97,6 +97,15 @@ export function HomeContent() {
 
     const getCanonicalKey = (s: Stream): string => {
       if (
+        (s.id &&
+          (String(s.id).startsWith('evt_') ||
+            String(s.id).startsWith('studio_priv_'))) ||
+        s.accessMode === 'paid' ||
+        s.accessMode === 'private_free'
+      ) {
+        return `event:${s.id}`;
+      }
+      if (
         s.isWebRTC ||
         s.broadcastType === 'studio_webrtc' ||
         (s.id && (String(s.id).startsWith('studio_') || String(s.id).startsWith('live-')))
@@ -175,9 +184,9 @@ export function HomeContent() {
       const lowerCaseQuery = searchQuery.toLowerCase();
       result = result.filter(
         (s) =>
-          s.streamer.toLowerCase().includes(lowerCaseQuery) ||
-          s.title.toLowerCase().includes(lowerCaseQuery) ||
-          s.category.toLowerCase().includes(lowerCaseQuery)
+          (s.streamer || '').toLowerCase().includes(lowerCaseQuery) ||
+          (s.title || '').toLowerCase().includes(lowerCaseQuery) ||
+          (s.category || '').toLowerCase().includes(lowerCaseQuery)
       );
     }
     return result;
@@ -198,7 +207,7 @@ export function HomeContent() {
       <AppHeader searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
 
       <main className={cn('flex-1 pb-24', showHero ? '' : 'pt-20 lg:pt-24')}>
-        {showHero && <HeroBanner streams={streams} />}
+        {showHero && <HeroBanner streams={streams} promotedEvents={promotedEvents} />}
 
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-10 mt-8 space-y-12">
           {/* Barra de filtros por categoría */}

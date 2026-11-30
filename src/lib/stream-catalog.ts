@@ -721,13 +721,19 @@ export function findMasterChannel(streamOrId: string | Partial<Stream>): Channel
     if (
       streamOrId.isWebRTC ||
       streamOrId.broadcastType === 'studio_webrtc' ||
-      (streamOrId.id && String(streamOrId.id).startsWith('studio_'))
+      streamOrId.accessMode === 'paid' ||
+      streamOrId.accessMode === 'private_free' ||
+      (streamOrId.id &&
+        (String(streamOrId.id).startsWith('studio_') ||
+          String(streamOrId.id).startsWith('evt_')))
     ) {
       return null;
     }
   }
   const idToSearch = (typeof streamOrId === 'string' ? streamOrId : streamOrId.id || '').toLowerCase().trim();
-  if (idToSearch.startsWith('studio_') || idToSearch.startsWith('live-')) return null;
+  if (idToSearch.startsWith('studio_') || idToSearch.startsWith('live-') || idToSearch.startsWith('evt_')) {
+    return null;
+  }
   const streamerToSearch = (
     typeof streamOrId === 'object' ? streamOrId.streamer || streamOrId.title || '' : ''
   )
@@ -873,10 +879,32 @@ export function enrichStream(raw: Stream): Stream {
     (raw as any).posterUrl;
   const normalizedRawThumb = normalizeImageUrl(rawThumb);
 
+  const rawId = raw.id ? String(raw.id) : '';
+  const isEventRecord = rawId.startsWith('evt_') || rawId.startsWith('studio_priv_') || raw.accessMode === 'paid' || raw.accessMode === 'private_free';
+
+  if (isEventRecord) {
+    return {
+      ...raw,
+      isLive: raw.isLive ?? false,
+      situation: raw.situation || (raw.isLive ? 'live' : 'offline'),
+      isWebRTC: true,
+      broadcastType: 'studio_webrtc',
+      platform: 'WebRTC',
+      status: raw.status || 'published',
+      title: raw.title || 'Evento Exclusivo',
+      streamer: raw.streamer || 'StreamFLIX Eventos',
+      category: raw.category || 'Streaming',
+      thumbnailUrl:
+        normalizedRawThumb && !normalizedRawThumb.includes('unsplash.com')
+          ? normalizedRawThumb
+          : '/studio-streamflix-hero.jpg',
+    };
+  }
+
   if (
     raw.isWebRTC ||
     raw.broadcastType === 'studio_webrtc' ||
-    (raw.id && (String(raw.id).startsWith('studio_') || String(raw.id).startsWith('live-')))
+    (rawId && (rawId.startsWith('studio_') || rawId.startsWith('live-')))
   ) {
     return {
       ...raw,

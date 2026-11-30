@@ -60,7 +60,10 @@ export default function StreamPlayer({
     stream.isWebRTC ||
     platform === 'webrtc' ||
     stream.broadcastType === 'studio_webrtc' ||
-    (stream.id && (String(stream.id).startsWith('studio_') || String(stream.id).startsWith('live-')));
+    (stream.id &&
+      (String(stream.id).startsWith('studio_') ||
+        String(stream.id).startsWith('live-') ||
+        String(stream.id).startsWith('evt_')));
 
   const master = useMemo(() => findMasterChannel(stream), [stream]);
   const cleanDiscovered = useMemo(() => sanitizeDiscoveredVideoId(discoveredVideoId), [discoveredVideoId]);
@@ -204,7 +207,7 @@ export default function StreamPlayer({
     if (master?.streamUrl) {
       return master.streamUrl;
     }
-    const cleanStreamer = stream.streamer.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cleanStreamer = (stream.streamer || 'streamflix').toLowerCase().replace(/[^a-z0-9]/g, '');
     return `https://www.youtube.com/@${cleanStreamer}`;
   }, [stream, master, platform, cleanDiscovered]);
 

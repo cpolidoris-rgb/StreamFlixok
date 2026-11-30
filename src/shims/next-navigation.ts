@@ -41,8 +41,12 @@ export function useParams(): Record<string, string> {
 export function useRouter() {
   return {
     push: (url: string) => {
+      const prevPath = window.location.pathname;
       window.history.pushState({}, '', url);
       window.dispatchEvent(new PopStateEvent('popstate'));
+      if (window.location.pathname !== prevPath && !url.includes('#')) {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
     },
     replace: (url: string) => {
       window.history.replaceState({}, '', url);

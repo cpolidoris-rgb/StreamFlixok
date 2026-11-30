@@ -10,8 +10,12 @@ export default function Link({ href, children, className, onClick, ...props }: L
     if (onClick) onClick(e);
     if (!e.defaultPrevented && !props.target && !href.startsWith('http')) {
       e.preventDefault();
+      const prevPath = window.location.pathname;
       window.history.pushState({}, '', href);
       window.dispatchEvent(new PopStateEvent('popstate'));
+      if (window.location.pathname !== prevPath && !href.includes('#')) {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
     }
   };
 

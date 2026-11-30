@@ -155,6 +155,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   const [recoverEmail, setRecoverEmail] = useState('');
   const [isRecoveringPass, setIsRecoveringPass] = useState(false);
   const [countdownLabel, setCountdownLabel] = useState<string>('');
+  const [adminViewMode, setAdminViewMode] = useState<'auto' | 'buyer' | 'player'>('auto');
 
   const { data: rawStream, isLoading: isStreamLoading } = useDoc<Stream>(streamRef);
   const [studioStream, setStudioStream] = useState<(Stream & { isSyntheticFallback?: boolean }) | null>(null);
@@ -754,10 +755,10 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
           visitorId,
           userId: meta.userId,
           streamId: stream.id,
-          streamerName: stream.streamer,
-          title: stream.title,
-          category: stream.category,
-          platform: stream.platform,
+          streamerName: stream.streamer || 'Evento StreamFLIX',
+          title: stream.title || 'Evento en Vivo',
+          category: stream.category || 'Streaming',
+          platform: stream.platform || 'WebRTC',
           programName: meta.programName,
           city: geo?.city || 'Desconocido',
           region: geo?.region || 'Desconocido',
@@ -970,7 +971,21 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     }
   };
 
-  const isPlayerLocked = accessState.protected && (!accessState.checked || accessState.locked);
+  const isAdminSession = accessState.protected && accessState.via === 'admin';
+  const showAdminBuyerPreview =
+    isAdminSession &&
+    (adminViewMode === 'buyer' || (adminViewMode === 'auto' && !accessState.isLiveNow));
+  const isMissingEvent =
+    (streamId.startsWith('evt_') || streamId.startsWith('studio_priv_')) &&
+    accessState.checked &&
+    !accessState.protected &&
+    !accessState.event &&
+    !studioStream &&
+    !rawStream;
+  const isPlayerLocked =
+    (accessState.protected && (!accessState.checked || accessState.locked)) ||
+    showAdminBuyerPreview;
+
   const formattedPriceArs = useMemo(() => {
     const val = Number(accessState.event?.priceArs || stream.priceArs || 0);
     if (!val) return '';
@@ -1016,10 +1031,12 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
   if (!stream) return null;
 
+  const safeBgThumb = stream.thumbnailUrl ? stream.thumbnailUrl.replace(/"/g, '\\"') : '';
+
   return (
     <div className="relative min-h-screen w-full bg-black overflow-x-hidden">
-      {stream.thumbnailUrl && (
-        <div className="fixed inset-0 z-0 h-full w-full bg-cover bg-center opacity-40 grayscale-[0.5]" style={{ backgroundImage: `url(${stream.thumbnailUrl})`, filter: 'blur(20px)' }}></div>
+      {safeBgThumb && (
+        <div className="fixed inset-0 z-0 h-full w-full bg-cover bg-center opacity-40 grayscale-[0.5]" style={{ backgroundImage: `url("${safeBgThumb}")`, filter: 'blur(20px)' }}></div>
       )}
       <div className="relative z-10 flex flex-col min-h-screen">
         <AppHeader searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
@@ -1056,7 +1073,36 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
           <div className="flex flex-col lg:flex-row items-start gap-8">
               <div className="w-full lg:flex-1 min-w-0 flex flex-col gap-6">
-                  {accessState.protected && !accessState.locked && activePassCode && (
+                  {isAdminSession && (
+                    <div className="px-4 py-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-sky-200 font-semibold">
+                        {showAdminBuyerPreview
+                          ? 'Vista de comprador (Modo Admin): así ven el evento los usuarios antes de pagar.'
+                          : 'Modo Admin: acceso directo al reproductor habilitado.'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAdminViewMode(showAdminBuyerPreview ? 'player' : 'buyer')
+                          }
+                          className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold transition-colors cursor-pointer"
+                        >
+                          {showAdminBuyerPreview
+                            ? 'Entrar como Admin al reproductor'
+                            : 'Ver pantalla de pago'}
+                        </button>
+                        <Link
+                          href={`/broadcast?eventId=${encodeURIComponent(streamId)}`}
+                          className="px-3 py-1 rounded-lg bg-[#e50914] hover:bg-[#c80812] text-white font-semibold transition-colors"
+                        >
+                          Transmitir este evento
+                        </Link>
+                      </div>
+                    </div>
+                  )}
+
+                  {accessState.protected && !isPlayerLocked && activePassCode && (
                     <div className="px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-2 text-emerald-300 font-semibold">
                         <Ticket className="w-4 h-4 shrink-0" />
@@ -1076,13 +1122,37 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
                     </div>
                   )}
 
-                  <div className="relative w-full aspect-video bg-zinc-950 rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5">
-                      {isPlayerLocked ? (
-                        <div className="relative w-full h-full flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
-                          {stream.thumbnailUrl && (
+                  <div
+                    className={`relative w-full bg-zinc-950 rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5 ${
+                      isPlayerLocked || isMissingEvent ? 'min-h-[480px] sm:min-h-[540px]' : 'aspect-video'
+                    }`}
+                  >
+                      {isMissingEvent ? (
+                        <div className="relative w-full min-h-[480px] sm:min-h-[540px] flex flex-col items-center justify-center p-6 text-center gap-4">
+                          <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-zinc-400">
+                            <Ticket className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1.5 max-w-md">
+                            <h2 className="text-lg sm:text-xl font-bold text-white">
+                              Evento no disponible o finalizado
+                            </h2>
+                            <p className="text-xs sm:text-sm text-zinc-400">
+                              Este evento ya finalizó o todavía no fue publicado desde el panel de administración.
+                            </p>
+                          </div>
+                          <Link
+                            href="/"
+                            className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-[#e50914] hover:bg-[#c80812] text-white text-xs font-bold transition-colors"
+                          >
+                            <ArrowLeft className="w-4 h-4" /> Volver a la portada
+                          </Link>
+                        </div>
+                      ) : isPlayerLocked ? (
+                        <div className="relative w-full min-h-[480px] sm:min-h-[540px] flex items-center justify-center p-4 sm:p-8">
+                          {safeBgThumb && (
                             <div
                               className="absolute inset-0 bg-cover bg-center opacity-25 blur-sm scale-105"
-                              style={{ backgroundImage: `url(${stream.thumbnailUrl})` }}
+                              style={{ backgroundImage: `url("${safeBgThumb}")` }}
                             />
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black via-black/85 to-black/75" />

@@ -10,13 +10,14 @@ import {
   ChevronRight,
   CalendarDays,
   Radio,
+  Ticket,
+  Clock,
 } from 'lucide-react';
 import Link from 'next/link';
 import messiHeroImg from '@/assets/images/messi_monumental_farewell_1790334322599.jpg';
 import studioHeroImg from '@/assets/images/studio_streamflix_hero_1795604925374.jpg';
 import type { Stream } from '@/lib/data';
 import {
-  isChannelCurrentlyLive,
   getRealtimeViewerCount,
   formatViewerCount,
   normalizeImageUrl,
@@ -31,18 +32,32 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog';
 
+interface HeroEventMeta {
+  titleText: string;
+  organizer: string;
+  description: string;
+  scheduledLabel: string;
+  priceLabel: string;
+  isPaid: boolean;
+  isLive: boolean;
+  href: string;
+}
+
 interface HeroSlide {
   id: string;
-  kind: 'studio' | 'event' | 'channel';
+  kind: 'studio' | 'event' | 'channel' | 'paid_event' | 'private_event';
   fullBleed?: boolean;
   eyebrowLabel: string;
   category: string;
   metaRight?: string;
   title: React.ReactNode;
+  titleLabel?: string;
   description: string;
   href: string;
+  ctaLabel?: string;
   imageUrl: string;
   imagePosition?: string;
+  eventMeta?: HeroEventMeta;
 }
 
 const FALLBACK_IMAGE = '/logostream.svg';
@@ -61,17 +76,120 @@ function isLuzuChannel(stream: Stream): boolean {
   return id === 'luzu_live' || id === 'luzu-tv' || id === 'luzu' || name.includes('luzu');
 }
 
-export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
+function formatHeroEventDate(raw?: string): string {
+  if (!raw) return '';
+  try {
+    return new Intl.DateTimeFormat('es-AR', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      weekday: 'short',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(raw));
+  } catch {
+    return '';
+  }
+}
+
+function formatHeroPriceArs(price?: number): string {
+  const val = Number(price || 0);
+  if (!val) return '';
+  try {
+    return new Intl.NumberFormat('es-AR', {
+      style: 'currency',
+      currency: 'ARS',
+      maximumFractionDigits: 0,
+    }).format(val);
+  } catch {
+    return `$${val}`;
+  }
+}
+
+export default function HeroBanner({
+  streams = [],
+  promotedEvents = [],
+}: {
+  streams?: Stream[];
+  promotedEvents?: Stream[];
+}) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
 
   const slides: HeroSlide[] = useMemo(() => {
+    const eventById = new Map<string, Stream>();
+    for (const ev of promotedEvents) {
+      if (ev?.id) eventById.set(ev.id, ev);
+    }
+    for (const s of streams) {
+      if (s?.id && (s.accessMode === 'paid' || s.accessMode === 'private_free') && !eventById.has(s.id)) {
+        eventById.set(s.id, s);
+      }
+    }
+
+    const promotedSlides: HeroSlide[] = Array.from(eventById.values()).map((ev) => {
+      const isPaid = ev.accessMode === 'paid' && Number(ev.priceArs) > 0;
+      const isLiveNow = Boolean(ev.isLive || ev.situation === 'live');
+      const priceLabel = isPaid ? formatHeroPriceArs(ev.priceArs) : 'Acceso por invitación';
+      const scheduledLabel = formatHeroEventDate(ev.scheduledAt);
+      const thumb = normalizeImageUrl(ev.thumbnailUrl);
+      const safeImage =
+        thumb && !thumb.includes('unsplash.com') ? thumb : '/studio-streamflix-hero.jpg';
+      const organizer = ev.streamer || 'StreamFLIX Eventos';
+      const desc =
+        ev.description ||
+        (isPaid
+          ? `Evento pago exclusivo en directo por ${organizer}. Adquiere tu entrada con Mercado Pago para ver la transmisión.`
+          : `Transmisión privada exclusiva de ${organizer}. Ingresa con tu código de invitación.`);
+
+      return {
+        id: ev.id,
+        kind: isPaid ? 'paid_event' : 'private_event',
+        fullBleed: true,
+        eyebrowLabel: isLiveNow
+          ? isPaid
+            ? 'En Vivo Ahora · Evento Pago'
+            : 'En Vivo Ahora · Evento Privado'
+          : isPaid
+            ? 'Evento Pago · Entradas Disponibles'
+            : 'Evento Privado Programado',
+        category: organizer,
+        metaRight: [
+          isPaid ? `Ticket ${priceLabel} ARS` : 'Solo invitación',
+          scheduledLabel ? `${scheduledLabel} hs` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        title: ev.title || 'Evento Especial',
+        titleLabel: ev.title || 'Evento Especial',
+        description: desc,
+        href: `/stream/${ev.id}`,
+        ctaLabel: isPaid ? (isLiveNow ? 'Entrar / Comprar entrada' : 'Comprar entrada') : 'Ver evento',
+        imageUrl: safeImage,
+        imagePosition: 'object-center',
+        eventMeta: {
+          titleText: ev.title || 'Evento Especial',
+          organizer,
+          description: desc,
+          scheduledLabel: scheduledLabel ? `${scheduledLabel} hs (ART)` : 'Horario a confirmar',
+          priceLabel: isPaid ? `${priceLabel} ARS` : 'Gratuito con código',
+          isPaid,
+          isLive: isLiveNow,
+          href: `/stream/${ev.id}`,
+        },
+      };
+    });
+
     const activeStudio = streams.find(
       (s) =>
-        s.isWebRTC ||
-        s.broadcastType === 'studio_webrtc' ||
-        (s.id && (String(s.id).startsWith('studio_') || String(s.id).startsWith('live-')))
+        s.accessMode !== 'paid' &&
+        s.accessMode !== 'private_free' &&
+        !String(s.id || '').startsWith('evt_') &&
+        (s.isWebRTC ||
+          s.broadcastType === 'studio_webrtc' ||
+          (s.id && (String(s.id).startsWith('studio_') || String(s.id).startsWith('live-'))))
     );
 
     const studioViewers = activeStudio ? getRealtimeViewerCount(activeStudio) : 0;
@@ -91,6 +209,7 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
           Estudio StreamFLIX en <span className="text-[#e50914]">vivo</span>
         </>
       ),
+      titleLabel: 'Estudio StreamFLIX en vivo',
       description:
         activeStudio?.description ||
         'Nuestra señal propia emitida directamente desde el Estudio StreamFLIX con tecnología WebRTC en tiempo real, imagen HD y audio sin demoras.',
@@ -107,6 +226,7 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
       category: 'Estadio Mâs Monumental',
       metaRight: 'Transmisión en directo',
       title: 'Messi: La Despedida de la Selección',
+      titleLabel: 'Messi: La Despedida de la Selección',
       description:
         'El último partido del capitán albiceleste ante más de 85.000 hinchas en Buenos Aires. Cobertura en directo desde la previa hasta el homenaje final.',
       href: '/stream/tyc-sports',
@@ -131,6 +251,7 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
           LUZU en <span className="text-[#e50914]">vivo</span>
         </>
       ),
+      titleLabel: 'LUZU en vivo',
       description:
         luzuStream?.description ||
         'Nadie Dice Nada - Señal oficial en tiempo real de LUZU por StreamFLIX sin cortes.',
@@ -151,6 +272,7 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
           OLGA en <span className="text-[#e50914]">vivo</span>
         </>
       ),
+      titleLabel: 'OLGA en vivo',
       description:
         olgaStream?.description ||
         'Soñé Que Volaba - Señal oficial en tiempo real de OLGA por StreamFLIX sin cortes.',
@@ -159,8 +281,8 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
       imagePosition: 'object-center',
     };
 
-    return [studioSlide, eventSlide, luzuSlide, olgaSlide];
-  }, [streams]);
+    return [...promotedSlides, studioSlide, eventSlide, luzuSlide, olgaSlide];
+  }, [streams, promotedEvents]);
 
   const totalSlides = slides.length;
   const safeIndex = activeIndex >= totalSlides ? 0 : activeIndex;
@@ -300,13 +422,82 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <Link
                 href={currentSlide.href}
-                className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-lg bg-red-600/85 hover:bg-red-600 text-white font-semibold text-sm shadow-[0_0_25px_rgba(229,9,20,0.6)] hover:shadow-[0_0_35px_rgba(229,9,20,0.85)] border border-red-400/40 hover:border-red-300/60 backdrop-blur-xl transition-all duration-300 whitespace-nowrap shrink-0"
+                className={cn(
+                  'inline-flex items-center justify-center gap-2 h-11 px-6 rounded-lg text-white font-semibold text-sm backdrop-blur-xl transition-all duration-300 whitespace-nowrap shrink-0',
+                  currentSlide.kind === 'paid_event'
+                    ? 'bg-sky-600 hover:bg-sky-500 border border-sky-400/50 shadow-[0_0_25px_rgba(14,165,233,0.55)]'
+                    : 'bg-red-600/85 hover:bg-red-600 shadow-[0_0_25px_rgba(229,9,20,0.6)] hover:shadow-[0_0_35px_rgba(229,9,20,0.85)] border border-red-400/40 hover:border-red-300/60'
+                )}
               >
-                <Play className="w-4 h-4 fill-white text-white" />
-                <span>Ver transmisión</span>
+                {currentSlide.kind === 'paid_event' ? (
+                  <Ticket className="w-4 h-4 text-white" />
+                ) : (
+                  <Play className="w-4 h-4 fill-white text-white" />
+                )}
+                <span>{currentSlide.ctaLabel || 'Ver transmisión'}</span>
               </Link>
 
-              {currentSlide.kind === 'studio' ? (
+              {currentSlide.kind === 'paid_event' || currentSlide.kind === 'private_event' ? (
+                <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+                  <DialogTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Info className="w-4 h-4" />
+                      <span>Detalles del evento</span>
+                    </button>
+                  </DialogTrigger>
+                  <DialogContent className="bg-zinc-950 border-white/15 text-white max-w-lg">
+                    <DialogHeader>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-sky-400">
+                        {currentSlide.eventMeta?.isPaid ? 'Evento Pago Exclusivo' : 'Evento Privado'}
+                      </p>
+                      <DialogTitle className="text-2xl font-bold text-white tracking-tight">
+                        {currentSlide.eventMeta?.titleText || currentSlide.category}
+                      </DialogTitle>
+                      <DialogDescription className="text-zinc-400 text-sm">
+                        {currentSlide.eventMeta?.description}
+                      </DialogDescription>
+                    </DialogHeader>
+
+                    <div className="space-y-4 py-2 text-sm">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
+                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 text-sky-400" /> Fecha y Hora
+                          </span>
+                          <p className="font-semibold text-white">
+                            {currentSlide.eventMeta?.scheduledLabel}
+                          </p>
+                        </div>
+
+                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
+                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
+                            <Ticket className="h-3.5 w-3.5 text-emerald-400" /> Entrada
+                          </span>
+                          <p className="font-semibold text-white tabular-nums">
+                            {currentSlide.eventMeta?.priceLabel}
+                          </p>
+                          <p className="text-xs text-zinc-400">
+                            {currentSlide.eventMeta?.organizer}
+                          </p>
+                        </div>
+                      </div>
+
+                      <Link
+                        href={currentSlide.href}
+                        onClick={() => setIsDialogOpen(false)}
+                        className="block w-full text-center bg-[#009ee3] hover:bg-[#0089c7] text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
+                      >
+                        {currentSlide.eventMeta?.isPaid
+                          ? 'Ir a comprar entrada con Mercado Pago'
+                          : 'Ingresar al evento'}
+                      </Link>
+                    </div>
+                  </DialogContent>
+                </Dialog>
+              ) : currentSlide.kind === 'studio' ? (
                 <Link
                   href="/studio"
                   className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
@@ -403,7 +594,7 @@ export default function HeroBanner({ streams = [] }: { streams?: Stream[] }) {
                     type="button"
                     role="tab"
                     aria-selected={isSelected}
-                    aria-label={`Ver destacado ${idx + 1}: ${slide.title}`}
+                    aria-label={`Ver destacado ${idx + 1}: ${slide.titleLabel || slide.category}`}
                     onClick={() => setActiveIndex(idx)}
                     className={cn(
                       'h-1.5 rounded-full transition-all duration-200 cursor-pointer',
