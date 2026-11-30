@@ -45,11 +45,17 @@ export function HomeContent() {
   const { data: allRawStreams, isLoading } = useCollection<Stream>(channelsQuery);
 
   const [serverStudioBroadcasts, setServerStudioBroadcasts] = useState<Stream[]>([]);
+  const [promotedEvents, setPromotedEvents] = useState<Stream[]>([]);
 
   useEffect(() => {
     let isCancelled = false;
     const fetchStudio = async () => {
-      const serverList = await getActiveStudioBroadcasts();
+      const [serverList, eventsJson] = await Promise.all([
+        getActiveStudioBroadcasts(),
+        fetch('/api/events/public', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : { events: [] }))
+          .catch(() => ({ events: [] })),
+      ]);
 
       let localBroadcast: Stream | null = null;
       try {
@@ -57,7 +63,12 @@ export function HomeContent() {
           typeof window !== 'undefined' ? localStorage.getItem('streamflix_active_studio_broadcast') : null;
         if (stored) {
           const parsed = JSON.parse(stored);
-          if (parsed && parsed.situation === 'live' && parsed.lastHeartbeat > Date.now() - 35000) {
+          if (
+            parsed &&
+            parsed.situation === 'live' &&
+            parsed.lastHeartbeat > Date.now() - 35000 &&
+            (!parsed.accessMode || parsed.accessMode === 'public')
+          ) {
             localBroadcast = parsed;
           }
         }
@@ -69,10 +80,11 @@ export function HomeContent() {
           combined.unshift(localBroadcast);
         }
         setServerStudioBroadcasts(combined);
+        setPromotedEvents(Array.isArray(eventsJson?.events) ? eventsJson.events : []);
       }
     };
     fetchStudio();
-    const interval = setInterval(fetchStudio, 2000);
+    const interval = setInterval(fetchStudio, 4000);
     return () => {
       isCancelled = true;
       clearInterval(interval);
@@ -109,6 +121,10 @@ export function HomeContent() {
       addUnique(s);
     }
 
+    for (const ev of promotedEvents) {
+      addUnique(ev);
+    }
+
     const studioDefault = DEFAULT_STREAMS.find((s) => s.id === 'studio_streamflix_live');
     if (studioDefault) {
       addUnique(studioDefault);
@@ -129,7 +145,7 @@ export function HomeContent() {
     if (isMaster) return combined.filter(Boolean).map(enrichStream);
 
     return combined.filter((s) => s && s.status !== 'rejected').map(enrichStream);
-  }, [allRawStreams, serverStudioBroadcasts, user, userProfile]);
+  }, [allRawStreams, serverStudioBroadcasts, promotedEvents, user, userProfile]);
 
   const dynamicCategories = useMemo(() => {
     const streamCats = Array.from(new Set(streams.map((s) => s.category).filter(Boolean) as string[]));
@@ -253,6 +269,27 @@ export function HomeContent() {
             </section>
           ) : (
             <>
+              {/* Eventos Especiales / Pago Por Ver */}
+              {promotedEvents.length > 0 && (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="space-y-0.5">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                        Acceso Exclusivo & Entradas
+                      </span>
+                      <h2 className="text-xl md:text-2xl font-bold tracking-tight text-white">
+                        Eventos Especiales
+                      </h2>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
+                    {promotedEvents.map((ev) => (
+                      <StreamCard key={ev.id} stream={ev} />
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {/* Tendencias en Vivo */}
               {featuredStreams.length > 0 && (
                 <section className="relative py-10 my-6 space-y-6">

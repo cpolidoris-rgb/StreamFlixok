@@ -1,6 +1,7 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -382,6 +383,8 @@ interface ServerStudioBroadcast {
   thumbnailUrl: string;
   hostPeerId?: string;
   roomPeerId?: string;
+  accessMode?: 'public' | 'private_free' | 'paid';
+  hostControlSecret?: string;
   platform: 'WebRTC';
   isWebRTC: true;
   broadcastType: 'studio_webrtc';
@@ -794,6 +797,433 @@ function filterAnalyticsSessions(query: any): AnalyticsSession[] {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Private & Paid Live Events + Access Passes + Mercado Pago Checkout Pro
+// ---------------------------------------------------------------------------
+
+const MASTER_ADMIN_EMAIL = 'cpolidoris2@gmail.com';
+
+type EventAccessMode = 'private_free' | 'paid';
+type BroadcastAccessMode = 'public' | 'private_free' | 'paid';
+
+interface LiveEventItem {
+  id: string;
+  title: string;
+  streamer: string;
+  category: string;
+  description: string;
+  thumbnailUrl: string;
+  accessMode: EventAccessMode;
+  priceArs: number;
+  scheduledAt: string;
+  showOnHome: boolean;
+  status: 'scheduled' | 'live' | 'ended' | 'cancelled';
+  ephemeralStudio?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface EventAccessPass {
+  code: string;
+  eventId: string;
+  type: 'invite' | 'paid';
+  buyerName?: string;
+  buyerEmail?: string;
+  orderId?: string;
+  activeSessionId?: string;
+  activeLastSeen?: number;
+  revoked: boolean;
+  createdAt: number;
+}
+
+interface EventPaymentOrder {
+  id: string;
+  eventId: string;
+  eventTitle: string;
+  buyerName: string;
+  buyerEmail: string;
+  amountArs: number;
+  currency: 'ARS';
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  mpPreferenceId?: string;
+  mpInitPoint?: string;
+  mpPaymentId?: string;
+  passCode?: string;
+  createdAt: number;
+  paidAt?: number;
+}
+
+const EVENTS_FILE = path.resolve(__dirname, '.streamflix-events.json');
+const eventsMap = new Map<string, LiveEventItem>();
+const passesMap = new Map<string, EventAccessPass>();
+const ordersMap = new Map<string, EventPaymentOrder>();
+let eventsSaveTimer: NodeJS.Timeout | null = null;
+
+function loadEventsFromDisk() {
+  try {
+    if (!fs.existsSync(EVENTS_FILE)) return;
+    const raw = fs.readFileSync(EVENTS_FILE, 'utf8');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.events)) {
+      for (const ev of parsed.events) {
+        if (ev && typeof ev.id === 'string') eventsMap.set(ev.id, ev);
+      }
+    }
+    if (Array.isArray(parsed?.passes)) {
+      for (const p of parsed.passes) {
+        if (p && typeof p.code === 'string') passesMap.set(p.code.toUpperCase(), p);
+      }
+    }
+    if (Array.isArray(parsed?.orders)) {
+      for (const o of parsed.orders) {
+        if (o && typeof o.id === 'string') ordersMap.set(o.id, o);
+      }
+    }
+  } catch (err) {
+    console.warn('No se pudo leer eventos/pases de disco:', err);
+  }
+}
+
+function saveEventsNow() {
+  try {
+    if (eventsSaveTimer) {
+      clearTimeout(eventsSaveTimer);
+      eventsSaveTimer = null;
+    }
+    fs.writeFileSync(
+      EVENTS_FILE,
+      JSON.stringify({
+        events: Array.from(eventsMap.values()),
+        passes: Array.from(passesMap.values()),
+        orders: Array.from(ordersMap.values()),
+      }),
+      'utf8'
+    );
+  } catch (err) {
+    console.warn('No se pudo guardar eventos/pases en disco:', err);
+  }
+}
+
+function scheduleEventsSave() {
+  if (eventsSaveTimer) return;
+  eventsSaveTimer = setTimeout(() => {
+    eventsSaveTimer = null;
+    saveEventsNow();
+  }, 400);
+}
+
+loadEventsFromDisk();
+
+function readFirebaseWebApiKey(): string {
+  const fromEnv = (process.env.FIREBASE_WEB_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const providerPath = path.resolve(__dirname, 'src/firebase/provider.tsx');
+    if (fs.existsSync(providerPath)) {
+      const content = fs.readFileSync(providerPath, 'utf8');
+      const m = content.match(/apiKey\s*:\s*["']([^"']+)["']/);
+      if (m?.[1]) return m[1];
+    }
+  } catch {}
+  return '';
+}
+
+const FIREBASE_WEB_API_KEY = readFirebaseWebApiKey();
+
+function getMpAccessToken(): string {
+  return (process.env.MERCADOPAGO_ACCESS_TOKEN || '').trim();
+}
+
+function generateAccessPassCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return `SF-${out.slice(0, 4)}-${out.slice(4, 8)}`;
+}
+
+function createPassRecord(params: {
+  eventId: string;
+  type: 'invite' | 'paid';
+  buyerName?: string;
+  buyerEmail?: string;
+  orderId?: string;
+}): EventAccessPass {
+  let code = generateAccessPassCode();
+  while (passesMap.has(code)) {
+    code = generateAccessPassCode();
+  }
+  const record: EventAccessPass = {
+    code,
+    eventId: params.eventId,
+    type: params.type,
+    buyerName: params.buyerName?.trim().slice(0, 80) || undefined,
+    buyerEmail: params.buyerEmail?.trim().toLowerCase().slice(0, 120) || undefined,
+    orderId: params.orderId,
+    revoked: false,
+    createdAt: Date.now(),
+  };
+  passesMap.set(code, record);
+  scheduleEventsSave();
+  return record;
+}
+
+function sanitizeImageInput(url: unknown, fallback = '/studio-streamflix-hero.jpg'): string {
+  if (typeof url !== 'string') return fallback;
+  const trimmed = url.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('data:image/') && !trimmed.startsWith('data:image/svg+xml')) {
+    return trimmed.slice(0, 450_000);
+  }
+  if (trimmed.startsWith('/')) return trimmed.slice(0, 500);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().slice(0, 1000);
+    }
+  } catch {}
+  return fallback;
+}
+
+function extractBearerToken(req: express.Request): string {
+  const auth = String(req.headers.authorization || '').trim();
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+async function verifyAdminRequest(
+  req: express.Request
+): Promise<{ ok: boolean; status: number; email?: string; error?: string }> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return { ok: false, status: 401, error: 'Se requiere autenticación de administrador.' };
+  }
+  if (!FIREBASE_WEB_API_KEY) {
+    return { ok: false, status: 500, error: 'Configuración de autenticación no disponible.' };
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!resp.ok) {
+      return { ok: false, status: 401, error: 'Sesión inválida o expirada.' };
+    }
+    const data = (await resp.json()) as any;
+    const userObj = Array.isArray(data?.users) ? data.users[0] : null;
+    const email = String(userObj?.email || '').trim().toLowerCase();
+    if (!email || email !== MASTER_ADMIN_EMAIL) {
+      return { ok: false, status: 403, error: 'Acceso restringido al administrador principal.' };
+    }
+    return { ok: true, status: 200, email };
+  } catch {
+    return { ok: false, status: 503, error: 'No se pudo verificar la identidad.' };
+  }
+}
+
+function isProtectedStreamOrEvent(id: string): {
+  protected: boolean;
+  accessMode: BroadcastAccessMode;
+  event?: LiveEventItem;
+  broadcast?: ServerStudioBroadcast;
+} {
+  const event = eventsMap.get(id);
+  const broadcast = studioBroadcasts.get(id);
+  if (event) {
+    return { protected: true, accessMode: event.accessMode, event, broadcast };
+  }
+  if (broadcast && (broadcast.accessMode === 'private_free' || broadcast.accessMode === 'paid')) {
+    return { protected: true, accessMode: broadcast.accessMode, broadcast };
+  }
+  return { protected: false, accessMode: 'public', broadcast };
+}
+
+function sanitizeBroadcastForClient(b: ServerStudioBroadcast) {
+  const { hostControlSecret: _omit, ...rest } = b;
+  return rest;
+}
+
+function readPassFromReq(req: express.Request): string {
+  const fromQuery = typeof req.query.pass === 'string' ? req.query.pass : '';
+  const fromHeader = typeof req.headers['x-access-pass'] === 'string' ? req.headers['x-access-pass'] : '';
+  const fromBody =
+    typeof (req.body as any)?.accessPass === 'string'
+      ? (req.body as any).accessPass
+      : typeof (req.body as any)?.code === 'string'
+        ? (req.body as any).code
+        : '';
+  return (fromQuery || fromHeader || fromBody || '').trim().toUpperCase();
+}
+
+function readViewerIdFromReq(req: express.Request): string {
+  const q = typeof req.query.viewerId === 'string' ? req.query.viewerId : '';
+  const h = typeof req.headers['x-viewer-id'] === 'string' ? req.headers['x-viewer-id'] : '';
+  const b = typeof (req.body as any)?.viewerId === 'string' ? (req.body as any).viewerId : '';
+  return (q || h || b || '').trim().slice(0, 120);
+}
+
+async function checkHostOrAdminAuth(id: string, req: express.Request): Promise<boolean> {
+  const broadcast = studioBroadcasts.get(id);
+  const info = isProtectedStreamOrEvent(id);
+  if (!info.protected && !broadcast?.hostControlSecret) return true;
+  const hostSecret = String(req.headers['x-host-secret'] || (req.body as any)?.hostControlSecret || '').trim();
+  if (broadcast?.hostControlSecret && hostSecret && hostSecret === broadcast.hostControlSecret) {
+    return true;
+  }
+  const adminCheck = await verifyAdminRequest(req);
+  return adminCheck.ok;
+}
+
+async function checkStreamOrEventAccess(
+  id: string,
+  req: express.Request,
+  options?: { allowSingleSessionBypass?: boolean; passCodeOverride?: string; viewerIdOverride?: string }
+): Promise<{
+  allowed: boolean;
+  protected: boolean;
+  accessMode: BroadcastAccessMode;
+  reason?: string;
+  via?: 'public' | 'admin' | 'host' | 'pass';
+  pass?: EventAccessPass;
+}> {
+  const info = isProtectedStreamOrEvent(id);
+  if (!info.protected) {
+    return { allowed: true, protected: false, accessMode: 'public', via: 'public' };
+  }
+
+  const hostSecret = String(req.headers['x-host-secret'] || '').trim();
+  if (info.broadcast?.hostControlSecret && hostSecret && hostSecret === info.broadcast.hostControlSecret) {
+    return { allowed: true, protected: true, accessMode: info.accessMode, via: 'host' };
+  }
+
+  if (extractBearerToken(req)) {
+    const admin = await verifyAdminRequest(req);
+    if (admin.ok) {
+      return { allowed: true, protected: true, accessMode: info.accessMode, via: 'admin' };
+    }
+  }
+
+  const code = options?.passCodeOverride
+    ? options.passCodeOverride.trim().toUpperCase()
+    : readPassFromReq(req);
+  if (!code) {
+    return {
+      allowed: false,
+      protected: true,
+      accessMode: info.accessMode,
+      reason: info.accessMode === 'paid' ? 'PAYMENT_OR_PASS_REQUIRED' : 'INVITE_PASS_REQUIRED',
+    };
+  }
+
+  const pass = passesMap.get(code);
+  if (!pass || pass.eventId !== id) {
+    return {
+      allowed: false,
+      protected: true,
+      accessMode: info.accessMode,
+      reason: 'INVALID_PASS',
+    };
+  }
+
+  if (pass.revoked) {
+    return {
+      allowed: false,
+      protected: true,
+      accessMode: info.accessMode,
+      reason: 'PASS_REVOKED',
+    };
+  }
+
+  const viewerId = options?.viewerIdOverride
+    ? options.viewerIdOverride.trim().slice(0, 120)
+    : readViewerIdFromReq(req);
+  const now = Date.now();
+  const SESSION_TTL_MS = 22000;
+
+  if (viewerId && !options?.allowSingleSessionBypass) {
+    if (
+      pass.activeSessionId &&
+      pass.activeSessionId !== viewerId &&
+      pass.activeLastSeen &&
+      now - pass.activeLastSeen < SESSION_TTL_MS
+    ) {
+      return {
+        allowed: false,
+        protected: true,
+        accessMode: info.accessMode,
+        reason: 'PASS_IN_USE',
+      };
+    }
+    pass.activeSessionId = viewerId;
+    pass.activeLastSeen = now;
+    scheduleEventsSave();
+  }
+
+  return {
+    allowed: true,
+    protected: true,
+    accessMode: info.accessMode,
+    via: 'pass',
+    pass,
+  };
+}
+
+function getSafeRequestBaseUrl(req: express.Request): string {
+  const protoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const proto = protoRaw === 'https' ? 'https' : 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+    .split(',')[0]
+    .trim()
+    .replace(/[^a-zA-Z0-9.:-]/g, '');
+  return `${proto}://${host}`;
+}
+
+async function issuePassForApprovedMpPayment(order: EventPaymentOrder, mpPayment: any): Promise<string | null> {
+  if (!mpPayment) return null;
+  const status = String(mpPayment.status || '').toLowerCase();
+  const extRef = String(mpPayment.external_reference || '');
+  const amount = Number(mpPayment.transaction_amount || 0);
+  const currency = String(mpPayment.currency_id || 'ARS').toUpperCase();
+
+  if (status !== 'approved' || extRef !== order.id || amount < order.amountArs || currency !== 'ARS') {
+    if (status === 'rejected' || status === 'cancelled') {
+      order.status = status === 'cancelled' ? 'cancelled' : 'rejected';
+      order.mpPaymentId = String(mpPayment.id || order.mpPaymentId || '');
+      scheduleEventsSave();
+    }
+    return null;
+  }
+
+  if (order.status === 'approved' && order.passCode && passesMap.has(order.passCode)) {
+    return order.passCode;
+  }
+
+  const pass = createPassRecord({
+    eventId: order.eventId,
+    type: 'paid',
+    buyerName: order.buyerName,
+    buyerEmail: order.buyerEmail,
+    orderId: order.id,
+  });
+
+  order.status = 'approved';
+  order.paidAt = Date.now();
+  order.mpPaymentId = String(mpPayment.id || '');
+  order.passCode = pass.code;
+  saveEventsNow();
+  return pass.code;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -801,10 +1231,10 @@ async function startServer() {
 
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, x-broadcast-id, x-relay-session, x-relay-seq, x-relay-mime, x-relay-keyframe'
+      'Content-Type, Authorization, x-broadcast-id, x-relay-session, x-relay-seq, x-relay-mime, x-relay-keyframe, x-access-pass, x-host-secret, x-viewer-id'
     );
     if (req.method === 'OPTIONS') {
       res.status(200).end();
@@ -868,41 +1298,121 @@ async function startServer() {
     res.json({ status: 'live', viewerCount: null });
   });
 
-  // Studio & WebRTC signaling routes
-  app.post('/api/studio/start', (req, res) => {
+  // Studio & WebRTC signaling routes (with private & paid event access enforcement)
+  app.post('/api/studio/start', async (req, res) => {
     const body = req.body || {};
-    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : 'studio_' + Date.now();
+    const requestedAccessMode: BroadcastAccessMode =
+      body.accessMode === 'private_free' || body.accessMode === 'paid' ? body.accessMode : 'public';
+
+    const requestedId =
+      typeof body.id === 'string' && body.id.trim() ? body.id.trim().slice(0, 120) : '';
+    const existingEvent = requestedId ? eventsMap.get(requestedId) : undefined;
+
+    if (existingEvent || requestedId.startsWith('evt_') || requestedAccessMode === 'paid') {
+      const adminCheck = await verifyAdminRequest(req);
+      if (!adminCheck.ok) {
+        res.status(adminCheck.status).json({ success: false, error: adminCheck.error });
+        return;
+      }
+    }
+
+    const id = existingEvent
+      ? existingEvent.id
+      : requestedAccessMode === 'private_free'
+        ? requestedId && requestedId.startsWith('studio_priv_')
+          ? requestedId
+          : `studio_priv_${crypto.randomBytes(5).toString('hex')}`
+        : requestedId || `studio_${Date.now()}`;
+
+    const finalAccessMode: BroadcastAccessMode = existingEvent
+      ? existingEvent.accessMode
+      : requestedAccessMode;
+
+    const hostControlSecret = crypto.randomBytes(24).toString('hex');
+
     const broadcast: ServerStudioBroadcast = {
       id,
-      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'Transmisión en Vivo desde el Estudio',
-      streamer: typeof body.streamer === 'string' && body.streamer.trim() ? body.streamer.trim() : 'Conductor StreamFLIX',
-      category: typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'Streaming',
-      description: typeof body.description === 'string' ? body.description : '',
-      thumbnailUrl: typeof body.thumbnailUrl === 'string' && body.thumbnailUrl ? body.thumbnailUrl : '/studio-streamflix-hero.jpg',
+      title:
+        existingEvent?.title ||
+        (typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim()
+          : 'Transmisión en Vivo desde el Estudio'),
+      streamer:
+        existingEvent?.streamer ||
+        (typeof body.streamer === 'string' && body.streamer.trim()
+          ? body.streamer.trim()
+          : 'Conductor StreamFLIX'),
+      category:
+        existingEvent?.category ||
+        (typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'Streaming'),
+      description: existingEvent?.description || (typeof body.description === 'string' ? body.description : ''),
+      thumbnailUrl: sanitizeImageInput(existingEvent?.thumbnailUrl || body.thumbnailUrl),
       hostPeerId: typeof body.hostPeerId === 'string' ? body.hostPeerId : undefined,
       roomPeerId: typeof body.roomPeerId === 'string' ? body.roomPeerId : undefined,
+      accessMode: finalAccessMode,
+      hostControlSecret,
       platform: 'WebRTC',
       isWebRTC: true,
       broadcastType: 'studio_webrtc',
       isLive: true,
       situation: 'live',
       status: 'published',
-      featured: true,
+      featured: finalAccessMode === 'public',
       viewerCount: 1,
       startedAt: Date.now(),
       lastHeartbeat: Date.now(),
     };
+
     studioBroadcasts.set(id, broadcast);
     studioViewerSessions.set(id, new Map());
-    res.json({ success: true, broadcast });
+
+    let initialPassCode: string | undefined;
+    if (existingEvent) {
+      existingEvent.status = 'live';
+      existingEvent.updatedAt = Date.now();
+      saveEventsNow();
+    } else if (finalAccessMode === 'private_free') {
+      const ev: LiveEventItem = {
+        id,
+        title: broadcast.title,
+        streamer: broadcast.streamer,
+        category: broadcast.category,
+        description: broadcast.description,
+        thumbnailUrl: broadcast.thumbnailUrl,
+        accessMode: 'private_free',
+        priceArs: 0,
+        scheduledAt: new Date().toISOString(),
+        showOnHome: false,
+        status: 'live',
+        ephemeralStudio: true,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      eventsMap.set(id, ev);
+      const pass = createPassRecord({ eventId: id, type: 'invite', buyerName: 'Invitación directa' });
+      initialPassCode = pass.code;
+      saveEventsNow();
+    }
+
+    res.json({
+      success: true,
+      broadcast: sanitizeBroadcastForClient(broadcast),
+      hostControlSecret,
+      initialPassCode,
+    });
   });
 
-  app.post('/api/studio/heartbeat', (req, res) => {
+  app.post('/api/studio/heartbeat', async (req, res) => {
     const body = req.body || {};
     const broadcastId = typeof body.broadcastId === 'string' ? body.broadcastId : '';
     const b = studioBroadcasts.get(broadcastId);
     const now = Date.now();
     if (b) {
+      const authorized = await checkHostOrAdminAuth(broadcastId, req);
+      if (!authorized) {
+        res.status(403).json({ success: false, error: 'No autorizado' });
+        return;
+      }
       b.lastHeartbeat = now;
       if (typeof body.hostPeerId === 'string' && body.hostPeerId) b.hostPeerId = body.hostPeerId;
       if (typeof body.roomPeerId === 'string' && body.roomPeerId) b.roomPeerId = body.roomPeerId;
@@ -935,18 +1445,36 @@ async function startServer() {
     });
   });
 
-  app.post('/api/studio/stop', (req, res) => {
-    const body = req.body || {};
-    const broadcastId = typeof body.broadcastId === 'string' ? body.broadcastId : '';
+  app.post('/api/studio/stop', async (req, res) => {
+    let body: any = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = {};
+      }
+    }
+    const broadcastId = typeof body?.broadcastId === 'string' ? body.broadcastId : '';
     if (broadcastId) {
+      const authorized = await checkHostOrAdminAuth(broadcastId, req);
+      if (!authorized) {
+        res.status(403).json({ success: false, error: 'No autorizado' });
+        return;
+      }
       studioBroadcasts.delete(broadcastId);
       studioViewerSessions.delete(broadcastId);
       studioRelayStreams.delete(broadcastId);
+      const ev = eventsMap.get(broadcastId);
+      if (ev && ev.status === 'live') {
+        ev.status = 'ended';
+        ev.updatedAt = Date.now();
+        scheduleEventsSave();
+      }
     }
     res.json({ success: true });
   });
 
-  app.get('/api/studio/active', (_req, res) => {
+  app.get('/api/studio/active', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const now = Date.now();
     for (const [id, b] of studioBroadcasts.entries()) {
@@ -956,12 +1484,34 @@ async function startServer() {
         studioRelayStreams.delete(id);
       }
     }
-    res.json({ broadcasts: Array.from(studioBroadcasts.values()) });
+    const includePrivate =
+      req.query.includePrivate === '1' && (await verifyAdminRequest(req)).ok;
+
+    const visible = Array.from(studioBroadcasts.values())
+      .filter((b) => {
+        if (includePrivate) return true;
+        return !b.accessMode || b.accessMode === 'public';
+      })
+      .map((b) => {
+        const relay = studioRelayStreams.get(b.id);
+        return {
+          ...sanitizeBroadcastForClient(b),
+          hasLiveRelay: Boolean(relay && now - relay.updatedAt <= 20000),
+        };
+      });
+
+    res.json({ broadcasts: visible });
   });
 
-  const handleStudioBroadcastGet = (req: express.Request, res: express.Response) => {
+  const handleStudioBroadcastGet = async (req: express.Request, res: express.Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const id = String(req.query.id || '');
+    const access = await checkStreamOrEventAccess(id, req);
+    if (!access.allowed) {
+      res.status(403).json({ locked: true, error: access.reason || 'ACCESS_REQUIRED', broadcast: null });
+      return;
+    }
+
     const b = studioBroadcasts.get(id);
     if (b && Date.now() - b.lastHeartbeat > 35000) {
       studioBroadcasts.delete(id);
@@ -970,7 +1520,7 @@ async function startServer() {
       res.json({ broadcast: null });
       return;
     }
-    res.json({ broadcast: b || null });
+    res.json({ broadcast: b ? sanitizeBroadcastForClient(b) : null });
   };
   app.get('/api/studio/stream', handleStudioBroadcastGet);
   app.get('/api/studio/broadcast', handleStudioBroadcastGet);
@@ -979,7 +1529,7 @@ async function startServer() {
   app.post(
     '/api/studio/relay/chunk',
     express.raw({ type: 'application/octet-stream', limit: '3mb' }),
-    (req, res) => {
+    async (req, res) => {
       const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
       const sessionId = String(req.headers['x-relay-session'] || '').trim();
       const seq = Number(req.headers['x-relay-seq'] || '0');
@@ -989,6 +1539,11 @@ async function startServer() {
 
       if (!broadcastId || !sessionId || !Number.isFinite(seq) || buf.length === 0) {
         res.status(400).json({ ok: false });
+        return;
+      }
+
+      if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+        res.status(403).json({ ok: false, error: 'FORBIDDEN' });
         return;
       }
 
@@ -1094,11 +1649,15 @@ async function startServer() {
   app.post(
     '/api/studio/relay/frame',
     express.raw({ type: ['image/jpeg', 'application/octet-stream'], limit: '1mb' }),
-    (req, res) => {
+    async (req, res) => {
       const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (!broadcastId || buf.length === 0) {
         res.status(400).json({ ok: false });
+        return;
+      }
+      if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+        res.status(403).json({ ok: false, error: 'FORBIDDEN' });
         return;
       }
       const now = Date.now();
@@ -1130,11 +1689,15 @@ async function startServer() {
   app.post(
     '/api/studio/relay/audio',
     express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '512kb' }),
-    (req, res) => {
+    async (req, res) => {
       const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (!broadcastId || buf.length === 0) {
         res.status(400).json({ ok: false });
+        return;
+      }
+      if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+        res.status(403).json({ ok: false, error: 'FORBIDDEN' });
         return;
       }
       const now = Date.now();
@@ -1166,7 +1729,7 @@ async function startServer() {
     }
   );
 
-  app.get('/api/studio/relay/chunks', (req, res) => {
+  app.get('/api/studio/relay/chunks', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const broadcastId = String(req.query.id || '').trim();
     const viewerId = String(req.query.viewerId || '').trim();
@@ -1174,6 +1737,12 @@ async function startServer() {
     const after = Number(req.query.after ?? -1);
     const audioAfter = Number(req.query.audioAfter ?? -1);
     const mode = String(req.query.mode || 'mse');
+
+    const access = await checkStreamOrEventAccess(broadcastId, req);
+    if (!access.allowed) {
+      res.status(403).json({ active: false, locked: true, error: access.reason || 'ACCESS_REQUIRED' });
+      return;
+    }
 
     const state = studioRelayStreams.get(broadcastId);
     const now = Date.now();
@@ -1300,10 +1869,15 @@ async function startServer() {
     return session;
   };
 
-  app.post('/api/webrtc/viewer-offer', (req, res) => {
+  app.post('/api/webrtc/viewer-offer', async (req, res) => {
     const { broadcastId, viewerId, viewerPeerId, offer, candidates } = req.body || {};
     if (typeof broadcastId !== 'string' || typeof viewerId !== 'string' || !offer) {
       res.status(400).json({ success: false, error: 'Invalid offer payload' });
+      return;
+    }
+    const access = await checkStreamOrEventAccess(broadcastId, req);
+    if (!access.allowed) {
+      res.status(403).json({ success: false, locked: true, error: access.reason || 'ACCESS_REQUIRED' });
       return;
     }
     const existing = studioViewerSessions.get(broadcastId)?.get(viewerId);
@@ -1347,9 +1921,13 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get('/api/webrtc/broadcaster-poll', (req, res) => {
+  app.get('/api/webrtc/broadcaster-poll', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const broadcastId = String(req.query.broadcastId || '');
+    if (broadcastId && !(await checkHostOrAdminAuth(broadcastId, req))) {
+      res.status(403).json({ offers: [], error: 'FORBIDDEN' });
+      return;
+    }
     const sessions = studioViewerSessions.get(broadcastId);
     const offers: any[] = [];
     if (sessions) {
@@ -1375,10 +1953,14 @@ async function startServer() {
     res.json({ offers });
   });
 
-  app.post('/api/webrtc/host-answer', (req, res) => {
+  app.post('/api/webrtc/host-answer', async (req, res) => {
     const { broadcastId, viewerId, answer, candidates } = req.body || {};
     if (typeof broadcastId !== 'string' || typeof viewerId !== 'string' || !answer) {
       res.status(400).json({ success: false });
+      return;
+    }
+    if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+      res.status(403).json({ success: false, error: 'FORBIDDEN' });
       return;
     }
     const session = getOrCreateSession(broadcastId, viewerId);
@@ -1392,21 +1974,38 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get('/api/webrtc/viewer-poll', (req, res) => {
+  app.get('/api/webrtc/viewer-poll', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const broadcastId = String(req.query.broadcastId || '');
     const viewerId = String(req.query.viewerId || '');
+    const access = await checkStreamOrEventAccess(broadcastId, req);
+    if (!access.allowed) {
+      res.status(403).json({ answer: null, locked: true });
+      return;
+    }
     const sessions = studioViewerSessions.get(broadcastId);
     const session = sessions?.get(viewerId);
     if (session) session.lastSeen = Date.now();
     res.json({ answer: session?.hostAnswer || null });
   });
 
-  app.post('/api/webrtc/candidate', (req, res) => {
+  app.post('/api/webrtc/candidate', async (req, res) => {
     const { broadcastId, viewerId, sender, candidate } = req.body || {};
     if (typeof broadcastId !== 'string' || typeof viewerId !== 'string' || !candidate) {
       res.status(400).json({ success: false });
       return;
+    }
+    if (sender === 'host') {
+      if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+        res.status(403).json({ success: false });
+        return;
+      }
+    } else {
+      const access = await checkStreamOrEventAccess(broadcastId, req);
+      if (!access.allowed) {
+        res.status(403).json({ success: false, locked: true });
+        return;
+      }
     }
     const session = getOrCreateSession(broadcastId, viewerId);
     session.lastSeen = Date.now();
@@ -1418,11 +2017,23 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get('/api/webrtc/candidates', (req, res) => {
+  app.get('/api/webrtc/candidates', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const broadcastId = String(req.query.broadcastId || '');
     const viewerId = String(req.query.viewerId || '');
     const recipient = String(req.query.recipient || '');
+    if (recipient === 'host') {
+      if (!(await checkHostOrAdminAuth(broadcastId, req))) {
+        res.status(403).json({ candidates: [] });
+        return;
+      }
+    } else {
+      const access = await checkStreamOrEventAccess(broadcastId, req);
+      if (!access.allowed) {
+        res.status(403).json({ candidates: [], locked: true });
+        return;
+      }
+    }
     const sessions = studioViewerSessions.get(broadcastId);
     const session = sessions?.get(viewerId);
     let candidates: any[] = [];
@@ -1438,10 +2049,18 @@ async function startServer() {
   });
 
   app.post('/api/webrtc/viewer-disconnect', (req, res) => {
-    const { broadcastId, viewerId } = req.body || {};
+    const { broadcastId, viewerId, accessPass } = req.body || {};
     const sessions = studioViewerSessions.get(broadcastId);
     if (sessions && viewerId) {
       sessions.delete(viewerId);
+    }
+    if (typeof accessPass === 'string' && accessPass.trim() && typeof viewerId === 'string' && viewerId.trim()) {
+      const pass = passesMap.get(accessPass.trim().toUpperCase());
+      if (pass && pass.activeSessionId === viewerId.trim()) {
+        pass.activeSessionId = undefined;
+        pass.activeLastSeen = undefined;
+        scheduleEventsSave();
+      }
     }
     res.json({ success: true });
   });
@@ -1894,6 +2513,665 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="streamflix-audiencia-geo.csv"');
     res.send(csv);
+  });
+
+  // -------------------------------------------------------------------------
+  // Public Events Discovery, Paywall Status, Pass Validation & Recovery
+  // -------------------------------------------------------------------------
+
+  app.get('/api/events/public', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const now = Date.now();
+    const list = Array.from(eventsMap.values())
+      .filter((ev) => ev.status !== 'cancelled' && ev.status !== 'ended' && ev.showOnHome)
+      .map((ev) => {
+        const b = studioBroadcasts.get(ev.id);
+        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+        return {
+          id: ev.id,
+          title: ev.title,
+          streamer: ev.streamer,
+          category: ev.category,
+          description: ev.description,
+          thumbnailUrl: ev.thumbnailUrl,
+          accessMode: ev.accessMode,
+          isPrivate: true,
+          priceArs: ev.priceArs,
+          scheduledAt: ev.scheduledAt,
+          showOnHome: ev.showOnHome,
+          eventStatus: isLiveNow ? 'live' : ev.status,
+          platform: 'WebRTC',
+          isWebRTC: true,
+          broadcastType: 'studio_webrtc',
+          isLive: isLiveNow,
+          situation: isLiveNow ? 'live' : 'offline',
+          viewerCount: isLiveNow ? b?.viewerCount || 1 : 0,
+          tags: [ev.accessMode === 'paid' ? 'Evento Pago' : 'Privado', ev.category],
+        };
+      })
+      .sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
+
+    res.json({ events: list });
+  });
+
+  app.get('/api/events/access-status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const eventId = String(req.query.eventId || '').trim();
+    if (!eventId) {
+      res.status(400).json({ error: 'Falta eventId' });
+      return;
+    }
+
+    const ev = eventsMap.get(eventId);
+    const b = studioBroadcasts.get(eventId);
+    const now = Date.now();
+    const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+
+    if (!ev && (!b || !b.accessMode || b.accessMode === 'public')) {
+      res.json({
+        protected: false,
+        locked: false,
+        accessMode: 'public',
+        isLiveNow,
+        event: null,
+      });
+      return;
+    }
+
+    const access = await checkStreamOrEventAccess(eventId, req);
+    const safeEvent = ev
+      ? {
+          id: ev.id,
+          title: ev.title,
+          streamer: ev.streamer,
+          category: ev.category,
+          description: ev.description,
+          thumbnailUrl: ev.thumbnailUrl,
+          accessMode: ev.accessMode,
+          priceArs: ev.priceArs,
+          scheduledAt: ev.scheduledAt,
+          showOnHome: ev.showOnHome,
+          status: isLiveNow ? 'live' : ev.status,
+          isLiveNow,
+        }
+      : {
+          id: eventId,
+          title: b?.title || 'Transmisión Privada',
+          streamer: b?.streamer || 'Estudio StreamFLIX',
+          category: b?.category || 'Streaming',
+          description: b?.description || '',
+          thumbnailUrl: b?.thumbnailUrl || '/studio-streamflix-hero.jpg',
+          accessMode: b?.accessMode || 'private_free',
+          priceArs: 0,
+          scheduledAt: new Date(b?.startedAt || now).toISOString(),
+          showOnHome: false,
+          status: isLiveNow ? 'live' : 'ended',
+          isLiveNow,
+        };
+
+    res.json({
+      protected: true,
+      locked: !access.allowed,
+      lockReason: access.allowed ? null : access.reason || 'ACCESS_REQUIRED',
+      via: access.via || null,
+      accessMode: safeEvent.accessMode,
+      isLiveNow,
+      mpConfigured: Boolean(getMpAccessToken()),
+      event: safeEvent,
+    });
+  });
+
+  app.post('/api/events/validate-pass', async (req, res) => {
+    const body = req.body || {};
+    const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+    const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+    const viewerId = typeof body.viewerId === 'string' ? body.viewerId.trim() : '';
+
+    if (!eventId || !code) {
+      res.status(400).json({ ok: false, error: 'Ingresa un código de acceso válido.' });
+      return;
+    }
+
+    const access = await checkStreamOrEventAccess(eventId, req, {
+      passCodeOverride: code,
+      viewerIdOverride: viewerId,
+    });
+
+    if (!access.allowed) {
+      const msg =
+        access.reason === 'PASS_IN_USE'
+          ? 'Este código ya está activo en otra pantalla simultánea. Cierra la otra sesión o espera unos segundos.'
+          : access.reason === 'PASS_REVOKED'
+            ? 'Este código de acceso fue revocado por el administrador.'
+            : 'El código ingresado no es válido para este evento.';
+      res.status(403).json({ ok: false, reason: access.reason, error: msg });
+      return;
+    }
+
+    res.json({ ok: true, code, eventId });
+  });
+
+  app.post('/api/events/recover-pass', (req, res) => {
+    const body = req.body || {};
+    const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+    const buyerEmail = typeof body.buyerEmail === 'string' ? body.buyerEmail.trim().toLowerCase() : '';
+    if (!eventId || !buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
+      res.status(400).json({ ok: false, error: 'Ingresa un email válido.' });
+      return;
+    }
+
+    const matchingOrder = Array.from(ordersMap.values())
+      .filter(
+        (o) =>
+          o.eventId === eventId &&
+          o.buyerEmail.toLowerCase() === buyerEmail &&
+          o.status === 'approved' &&
+          o.passCode
+      )
+      .sort((a, b) => (b.paidAt || b.createdAt) - (a.paidAt || a.createdAt))[0];
+
+    if (!matchingOrder?.passCode) {
+      res.status(404).json({
+        ok: false,
+        error: 'No encontramos un pago aprobado con ese email para este evento.',
+      });
+      return;
+    }
+
+    const pass = passesMap.get(matchingOrder.passCode);
+    if (!pass || pass.revoked) {
+      res.status(403).json({ ok: false, error: 'La entrada asociada fue revocada.' });
+      return;
+    }
+
+    res.json({ ok: true, passCode: pass.code });
+  });
+
+  // -------------------------------------------------------------------------
+  // Mercado Pago Checkout Pro Integration (Server-side pricing & verification)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/payments/mercadopago/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = getMpAccessToken();
+    res.json({
+      configured: Boolean(token),
+      isSandbox: token.startsWith('TEST-'),
+    });
+  });
+
+  app.post('/api/payments/mercadopago/create-preference', async (req, res) => {
+    const mpToken = getMpAccessToken();
+    if (!mpToken) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        error: 'MERCADOPAGO_ACCESS_TOKEN_MISSING',
+        message:
+          'Mercado Pago aún no está configurado en el servidor (falta MERCADOPAGO_ACCESS_TOKEN). Contacta al administrador.',
+      });
+      return;
+    }
+
+    const body = req.body || {};
+    const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+    const buyerName = typeof body.buyerName === 'string' ? body.buyerName.trim().slice(0, 80) : '';
+    const buyerEmail = typeof body.buyerEmail === 'string' ? body.buyerEmail.trim().toLowerCase().slice(0, 120) : '';
+
+    const ev = eventsMap.get(eventId);
+    if (!ev || ev.accessMode !== 'paid' || !Number.isFinite(ev.priceArs) || ev.priceArs <= 0) {
+      res.status(404).json({ ok: false, error: 'Evento pago no encontrado o sin importe válido.' });
+      return;
+    }
+    if (ev.status === 'cancelled' || ev.status === 'ended') {
+      res.status(400).json({ ok: false, error: 'Este evento ya finalizó o fue cancelado.' });
+      return;
+    }
+    if (!buyerName || buyerName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Ingresa tu nombre y apellido.' });
+      return;
+    }
+    if (!buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
+      res.status(400).json({ ok: false, error: 'Ingresa un email válido para tu entrada.' });
+      return;
+    }
+
+    const orderId = `ord_${crypto.randomBytes(8).toString('hex')}`;
+    const order: EventPaymentOrder = {
+      id: orderId,
+      eventId: ev.id,
+      eventTitle: ev.title,
+      buyerName,
+      buyerEmail,
+      amountArs: Math.round(ev.priceArs * 100) / 100,
+      currency: 'ARS',
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+
+    const baseUrl = getSafeRequestBaseUrl(req);
+    const backSuccess = `${baseUrl}/stream/${encodeURIComponent(ev.id)}?orderId=${encodeURIComponent(order.id)}&mp_status=approved`;
+    const backPending = `${baseUrl}/stream/${encodeURIComponent(ev.id)}?orderId=${encodeURIComponent(order.id)}&mp_status=pending`;
+    const backFailure = `${baseUrl}/stream/${encodeURIComponent(ev.id)}?orderId=${encodeURIComponent(order.id)}&mp_status=failure`;
+
+    const prefPayload: Record<string, any> = {
+      items: [
+        {
+          id: ev.id,
+          title: `Entrada StreamFLIX: ${ev.title}`.slice(0, 200),
+          description: `${ev.streamer} • Acceso individual en vivo`.slice(0, 240),
+          quantity: 1,
+          currency_id: 'ARS',
+          unit_price: order.amountArs,
+        },
+      ],
+      payer: {
+        name: buyerName,
+        email: buyerEmail,
+      },
+      external_reference: order.id,
+      back_urls: {
+        success: backSuccess,
+        pending: backPending,
+        failure: backFailure,
+      },
+      binary_mode: true,
+      statement_descriptor: 'STREAMFLIX LIVE',
+    };
+
+    if (baseUrl.startsWith('https://')) {
+      prefPayload.auto_return = 'approved';
+      prefPayload.notification_url = `${baseUrl}/api/payments/mercadopago/webhook`;
+    }
+
+    try {
+      const mpRes = await fetch('https://api.mercadopago.com/checkout/preferences', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${mpToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(prefPayload),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const mpData = (await mpRes.json()) as any;
+      if (!mpRes.ok || (!mpData?.init_point && !mpData?.sandbox_init_point)) {
+        res.status(502).json({
+          ok: false,
+          error: mpData?.message || 'No se pudo iniciar el checkout con Mercado Pago.',
+        });
+        return;
+      }
+
+      const isSandboxToken = mpToken.startsWith('TEST-');
+      order.mpPreferenceId = String(mpData.id || '');
+      order.mpInitPoint = isSandboxToken
+        ? String(mpData.sandbox_init_point || mpData.init_point)
+        : String(mpData.init_point || mpData.sandbox_init_point);
+      ordersMap.set(order.id, order);
+      saveEventsNow();
+
+      res.json({
+        ok: true,
+        orderId: order.id,
+        isSandbox: isSandboxToken,
+        initPoint: order.mpInitPoint,
+        sandboxInitPoint: mpData.sandbox_init_point || order.mpInitPoint,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Error de conexión con Mercado Pago. Intenta nuevamente.',
+      });
+    }
+  });
+
+  app.get('/api/payments/mercadopago/verify', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const orderId = String(req.query.orderId || '').trim();
+    const rawPaymentId = String(req.query.paymentId || req.query.payment_id || req.query.collection_id || '').trim();
+
+    if (!orderId) {
+      res.status(400).json({ ok: false, error: 'Falta orderId' });
+      return;
+    }
+
+    const order = ordersMap.get(orderId);
+    if (!order) {
+      res.status(404).json({ ok: false, error: 'Orden de compra no encontrada.' });
+      return;
+    }
+
+    if (order.status === 'approved' && order.passCode) {
+      res.json({ ok: true, status: 'approved', passCode: order.passCode, orderId: order.id });
+      return;
+    }
+
+    const mpToken = getMpAccessToken();
+    if (!mpToken) {
+      res.status(503).json({ ok: false, error: 'MERCADOPAGO_ACCESS_TOKEN_MISSING' });
+      return;
+    }
+
+    try {
+      let verifiedPayment: any = null;
+      if (rawPaymentId && /^\d{1,24}$/.test(rawPaymentId)) {
+        const payRes = await fetch(`https://api.mercadopago.com/v1/payments/${rawPaymentId}`, {
+          headers: { Authorization: `Bearer ${mpToken}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (payRes.ok) {
+          verifiedPayment = await payRes.json();
+        }
+      }
+
+      if (!verifiedPayment) {
+        const searchRes = await fetch(
+          `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(order.id)}&sort=date_created&criteria=desc`,
+          {
+            headers: { Authorization: `Bearer ${mpToken}` },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (searchRes.ok) {
+          const searchJson = (await searchRes.json()) as any;
+          const results = Array.isArray(searchJson?.results) ? searchJson.results : [];
+          verifiedPayment =
+            results.find((p: any) => String(p?.status || '').toLowerCase() === 'approved') || results[0] || null;
+        }
+      }
+
+      if (verifiedPayment) {
+        const issuedCode = await issuePassForApprovedMpPayment(order, verifiedPayment);
+        if (issuedCode) {
+          res.json({ ok: true, status: 'approved', passCode: issuedCode, orderId: order.id });
+          return;
+        }
+      }
+
+      res.json({ ok: false, status: order.status, passCode: null, orderId: order.id });
+    } catch {
+      res.status(502).json({ ok: false, error: 'No se pudo consultar el estado del pago.' });
+    }
+  });
+
+  app.post('/api/payments/mercadopago/webhook', async (req, res) => {
+    const mpToken = getMpAccessToken();
+    const webhookSecret = (process.env.MERCADOPAGO_WEBHOOK_SECRET || '').trim();
+    const queryDataId = String((req.query['data.id'] as string) || (req.query.id as string) || '').trim();
+    const bodyDataId = String((req.body as any)?.data?.id || (req.body as any)?.id || '').trim();
+    const paymentId = queryDataId || bodyDataId;
+    const topic = String((req.query.topic as string) || (req.query.type as string) || (req.body as any)?.type || '').toLowerCase();
+
+    if (webhookSecret && paymentId) {
+      const sigHeader = String(req.headers['x-signature'] || '');
+      const reqIdHeader = String(req.headers['x-request-id'] || '');
+      const parts = Object.fromEntries(
+        sigHeader.split(',').map((kv) => {
+          const [k, v] = kv.trim().split('=');
+          return [k, v];
+        })
+      );
+      if (parts.ts && parts.v1) {
+        const manifest = `id:${paymentId};request-id:${reqIdHeader};ts:${parts.ts};`;
+        const expected = crypto.createHmac('sha256', webhookSecret).update(manifest).digest('hex');
+        const bufA = Buffer.from(parts.v1, 'utf8');
+        const bufB = Buffer.from(expected, 'utf8');
+        if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+          res.status(401).json({ received: false });
+          return;
+        }
+      }
+    }
+
+    if (mpToken && paymentId && /^\d{1,24}$/.test(paymentId) && (!topic || topic.includes('payment'))) {
+      try {
+        const payRes = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+          headers: { Authorization: `Bearer ${mpToken}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (payRes.ok) {
+          const payment = (await payRes.json()) as any;
+          const orderId = String(payment?.external_reference || '').trim();
+          const order = orderId ? ordersMap.get(orderId) : undefined;
+          if (order) {
+            await issuePassForApprovedMpPayment(order, payment);
+          }
+        }
+      } catch {}
+    }
+
+    res.status(200).json({ received: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Events, Invitations & Ticket Sales Management (Master Admin Only)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/admin/events', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+
+    const now = Date.now();
+    const events = Array.from(eventsMap.values())
+      .map((ev) => {
+        const b = studioBroadcasts.get(ev.id);
+        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+        const evPasses = Array.from(passesMap.values()).filter((p) => p.eventId === ev.id);
+        const evOrders = Array.from(ordersMap.values()).filter((o) => o.eventId === ev.id);
+        const approvedOrders = evOrders.filter((o) => o.status === 'approved');
+        const revenueArs = approvedOrders.reduce((acc, o) => acc + (o.amountArs || 0), 0);
+        return {
+          ...ev,
+          isLiveNow,
+          passesCount: evPasses.filter((p) => !p.revoked).length,
+          paidTicketsCount: approvedOrders.length,
+          revenueArs,
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const passes = Array.from(passesMap.values())
+      .map((p) => ({
+        ...p,
+        inUseNow: Boolean(p.activeSessionId && p.activeLastSeen && now - p.activeLastSeen < 22000),
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const orders = Array.from(ordersMap.values()).sort((a, b) => b.createdAt - a.createdAt);
+
+    res.json({
+      mpConfigured: Boolean(getMpAccessToken()),
+      events,
+      passes,
+      orders,
+    });
+  });
+
+  app.post('/api/admin/events', async (req, res) => {
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+
+    const body = req.body || {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+    const streamer = typeof body.streamer === 'string' ? body.streamer.trim().slice(0, 100) : '';
+    const category = typeof body.category === 'string' && body.category.trim() ? body.category.trim().slice(0, 60) : 'Streaming';
+    const description = typeof body.description === 'string' ? body.description.trim().slice(0, 600) : '';
+    const accessMode: EventAccessMode = body.accessMode === 'private_free' ? 'private_free' : 'paid';
+    const rawPrice = Number(body.priceArs);
+    const priceArs = accessMode === 'paid' ? Math.round(rawPrice * 100) / 100 : 0;
+    const scheduledAt = typeof body.scheduledAt === 'string' && body.scheduledAt.trim()
+      ? body.scheduledAt.trim()
+      : new Date(Date.now() + 3600 * 1000).toISOString();
+    const showOnHome = typeof body.showOnHome === 'boolean' ? body.showOnHome : accessMode === 'paid';
+    const thumbnailUrl = sanitizeImageInput(body.thumbnailUrl);
+
+    if (!title || !streamer) {
+      res.status(400).json({ error: 'El título y el canal/artista son obligatorios.' });
+      return;
+    }
+    if (accessMode === 'paid' && (!Number.isFinite(priceArs) || priceArs <= 0)) {
+      res.status(400).json({ error: 'Indica un importe en pesos (ARS) mayor a 0 para eventos pagos.' });
+      return;
+    }
+    if (Number.isNaN(new Date(scheduledAt).getTime())) {
+      res.status(400).json({ error: 'Fecha y hora del evento inválidas.' });
+      return;
+    }
+
+    const id = `evt_${crypto.randomBytes(6).toString('hex')}`;
+    const eventItem: LiveEventItem = {
+      id,
+      title,
+      streamer,
+      category,
+      description,
+      thumbnailUrl,
+      accessMode,
+      priceArs,
+      scheduledAt: new Date(scheduledAt).toISOString(),
+      showOnHome,
+      status: 'scheduled',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    eventsMap.set(id, eventItem);
+
+    let initialPass: EventAccessPass | null = null;
+    if (accessMode === 'private_free') {
+      initialPass = createPassRecord({ eventId: id, type: 'invite', buyerName: 'Pase inicial' });
+    }
+    saveEventsNow();
+
+    res.json({ ok: true, event: eventItem, initialPass });
+  });
+
+  app.patch('/api/admin/events/:id', async (req, res) => {
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+    const ev = eventsMap.get(String(req.params.id || ''));
+    if (!ev) {
+      res.status(404).json({ error: 'Evento no encontrado.' });
+      return;
+    }
+    const body = req.body || {};
+    if (typeof body.showOnHome === 'boolean') ev.showOnHome = body.showOnHome;
+    if (body.status === 'scheduled' || body.status === 'live' || body.status === 'ended' || body.status === 'cancelled') {
+      ev.status = body.status;
+    }
+    if (typeof body.title === 'string' && body.title.trim()) ev.title = body.title.trim().slice(0, 140);
+    if (typeof body.priceArs === 'number' && Number.isFinite(body.priceArs) && body.priceArs > 0 && ev.accessMode === 'paid') {
+      ev.priceArs = Math.round(body.priceArs * 100) / 100;
+    }
+    ev.updatedAt = Date.now();
+    saveEventsNow();
+    res.json({ ok: true, event: ev });
+  });
+
+  app.delete('/api/admin/events/:id', async (req, res) => {
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+    const id = String(req.params.id || '');
+    if (!eventsMap.has(id)) {
+      res.status(404).json({ error: 'Evento no encontrado.' });
+      return;
+    }
+    eventsMap.delete(id);
+    studioBroadcasts.delete(id);
+    studioViewerSessions.delete(id);
+    studioRelayStreams.delete(id);
+    for (const [code, p] of passesMap.entries()) {
+      if (p.eventId === id) passesMap.delete(code);
+    }
+    saveEventsNow();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/events/:id/passes', async (req, res) => {
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+    const id = String(req.params.id || '');
+    let ev = eventsMap.get(id);
+    if (!ev) {
+      const activeBroadcast = studioBroadcasts.get(id);
+      if (activeBroadcast && activeBroadcast.accessMode === 'private_free') {
+        ev = {
+          id,
+          title: activeBroadcast.title,
+          streamer: activeBroadcast.streamer,
+          category: activeBroadcast.category,
+          description: activeBroadcast.description,
+          thumbnailUrl: activeBroadcast.thumbnailUrl,
+          accessMode: 'private_free',
+          priceArs: 0,
+          scheduledAt: new Date(activeBroadcast.startedAt).toISOString(),
+          showOnHome: false,
+          status: 'live',
+          ephemeralStudio: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        eventsMap.set(id, ev);
+      }
+    }
+    if (!ev) {
+      res.status(404).json({ error: 'Evento no encontrado.' });
+      return;
+    }
+    const body = req.body || {};
+    const quantity = Math.max(1, Math.min(25, Math.floor(Number(body.quantity) || 1)));
+    const guestName = typeof body.guestName === 'string' ? body.guestName.trim().slice(0, 80) : '';
+    const guestEmail = typeof body.guestEmail === 'string' ? body.guestEmail.trim().toLowerCase().slice(0, 120) : '';
+
+    const created: EventAccessPass[] = [];
+    for (let i = 0; i < quantity; i++) {
+      created.push(
+        createPassRecord({
+          eventId: id,
+          type: 'invite',
+          buyerName: guestName || (quantity > 1 ? `Invitación #${i + 1}` : 'Invitación'),
+          buyerEmail: guestEmail || undefined,
+        })
+      );
+    }
+    saveEventsNow();
+    res.json({ ok: true, passes: created });
+  });
+
+  app.delete('/api/admin/passes/:code', async (req, res) => {
+    const admin = await verifyAdminRequest(req);
+    if (!admin.ok) {
+      res.status(admin.status).json({ error: admin.error });
+      return;
+    }
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const pass = passesMap.get(code);
+    if (!pass) {
+      res.status(404).json({ error: 'Código no encontrado.' });
+      return;
+    }
+    pass.revoked = true;
+    pass.activeSessionId = undefined;
+    pass.activeLastSeen = undefined;
+    saveEventsNow();
+    res.json({ ok: true, pass });
   });
 
   if (process.env.NODE_ENV !== 'production') {

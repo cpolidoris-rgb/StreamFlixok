@@ -46,6 +46,37 @@ export default function StreamCard({ stream: rawStream, rank }: { stream: Stream
 
   const isCurrentlyLive = isChannelCurrentlyLive(stream);
   const viewerCount = getRealtimeViewerCount(stream);
+  const isPaidEvent = stream.accessMode === 'paid' && Number(stream.priceArs) > 0;
+  const isPrivateEvent = stream.accessMode === 'private_free' || (stream.isPrivate && !isPaidEvent);
+
+  const formattedScheduled = React.useMemo(() => {
+    if (!stream.scheduledAt) return '';
+    try {
+      return new Intl.DateTimeFormat('es-AR', {
+        timeZone: 'America/Argentina/Buenos_Aires',
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(stream.scheduledAt));
+    } catch {
+      return '';
+    }
+  }, [stream.scheduledAt]);
+
+  const formattedPriceArs = React.useMemo(() => {
+    if (!isPaidEvent) return '';
+    try {
+      return new Intl.NumberFormat('es-AR', {
+        style: 'currency',
+        currency: 'ARS',
+        maximumFractionDigits: 0,
+      }).format(Number(stream.priceArs));
+    } catch {
+      return `$${stream.priceArs}`;
+    }
+  }, [isPaidEvent, stream.priceArs]);
 
   const handleToggleFavorite = async (e: React.MouseEvent) => {
     e.preventDefault();
@@ -87,8 +118,10 @@ export default function StreamCard({ stream: rawStream, rank }: { stream: Stream
 
       <div
         className={cn(
-          'relative z-10 rounded-xl overflow-hidden bg-zinc-950 border border-white/10 transition-all duration-200 ease-out',
-          'hover:border-white/25 hover:-translate-y-1 hover:shadow-xl hover:shadow-black/60'
+          'relative z-10 rounded-xl overflow-hidden bg-zinc-950 border transition-all duration-200 ease-out',
+          isPaidEvent
+            ? 'border-sky-500/35 hover:border-sky-400/70 hover:-translate-y-1 hover:shadow-xl hover:shadow-sky-950/40'
+            : 'border-white/10 hover:border-white/25 hover:-translate-y-1 hover:shadow-xl hover:shadow-black/60'
         )}
       >
         <Link
@@ -108,7 +141,7 @@ export default function StreamCard({ stream: rawStream, rank }: { stream: Stream
           />
 
           {/* Scrim inferior sutil */}
-          <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-black/20 pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/25 pointer-events-none" />
 
           {/* Overlay de reproducción al pasar el cursor */}
           <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center">
@@ -117,11 +150,29 @@ export default function StreamCard({ stream: rawStream, rank }: { stream: Stream
             </div>
           </div>
 
-          {/* Indicador En Vivo limpio */}
-          {isCurrentlyLive && (
-            <div className="absolute top-2.5 left-2.5 z-20">
+          {/* Indicadores superiores izquierdos */}
+          <div className="absolute top-2.5 left-2.5 z-20 flex items-center gap-1.5 flex-wrap max-w-[calc(100%-3.5rem)]">
+            {isCurrentlyLive && (
               <span className="inline-flex items-center gap-1 bg-[#e50914] text-white font-bold text-[10px] uppercase tracking-wider px-2 py-0.5 rounded">
                 EN VIVO
+              </span>
+            )}
+            {isPaidEvent && (
+              <span className="inline-flex items-center gap-1 bg-sky-500 text-black font-black text-[10px] uppercase tracking-wider px-2 py-0.5 rounded shadow">
+                Ticket {formattedPriceArs}
+              </span>
+            )}
+            {isPrivateEvent && (
+              <span className="inline-flex items-center gap-1 bg-zinc-900/90 border border-white/20 text-zinc-200 font-bold text-[10px] uppercase tracking-wider px-2 py-0.5 rounded">
+                Privado
+              </span>
+            )}
+          </div>
+
+          {formattedScheduled && !isCurrentlyLive && (isPaidEvent || isPrivateEvent) && (
+            <div className="absolute bottom-2 left-2.5 z-20">
+              <span className="inline-flex items-center bg-black/80 border border-white/15 text-zinc-200 font-medium text-[10px] px-2 py-0.5 rounded">
+                {formattedScheduled} hs
               </span>
             </div>
           )}
@@ -144,11 +195,17 @@ export default function StreamCard({ stream: rawStream, rank }: { stream: Stream
 
         <Link href={`/stream/${stream.id}`} className="block p-3.5 space-y-1">
           <h3 className="text-sm font-semibold text-zinc-100 truncate group-hover:text-white transition-colors">
-            {stream.streamer}
+            {isPaidEvent || isPrivateEvent ? stream.title : stream.streamer}
           </h3>
           <div className="flex items-center gap-1.5 text-xs text-zinc-400 tabular-nums truncate">
-            <span>{stream.category}</span>
-            {isCurrentlyLive && viewerCount > 0 && (
+            <span>{isPaidEvent || isPrivateEvent ? stream.streamer : stream.category}</span>
+            {isPaidEvent && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-sky-300 font-semibold">{formattedPriceArs}</span>
+              </>
+            )}
+            {isCurrentlyLive && viewerCount > 0 && !isPaidEvent && (
               <>
                 <span aria-hidden="true">·</span>
                 <span>{formatViewerCount(viewerCount)} viendo</span>

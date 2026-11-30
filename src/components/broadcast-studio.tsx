@@ -24,12 +24,19 @@ import {
   Send,
   Camera,
   Info,
+  Lock,
+  Globe,
+  Ticket,
+  ShieldCheck,
+  Plus,
+  Calendar,
 } from 'lucide-react';
 import AppHeader from './app-header';
 import { useUser } from '@/firebase/auth/use-user';
 import { useFirestore } from '@/firebase/provider';
-import { collection, addDoc, setDoc, serverTimestamp, doc, updateDoc, onSnapshot } from 'firebase/firestore';
+import { collection, addDoc, setDoc, serverTimestamp, doc, updateDoc } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
+import { isMasterAdmin } from '@/lib/admin';
 import { RTC_CONFIG } from '@/lib/webrtc-config';
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import {
@@ -44,6 +51,7 @@ import {
   pushRelayChunk,
   pushRelayFrame,
   pushRelayAudio,
+  type StudioRequestAuth,
 } from '@/lib/studio-service';
 
 function encodeWavMono16(samples: Int16Array, sampleRate: number): ArrayBuffer {
@@ -98,6 +106,10 @@ export default function BroadcastStudio() {
   const relayRecorderRef = useRef<MediaRecorder | null>(null);
   const relayNeedsUniversalRef = useRef<number>(0);
   const relayBroadcastIdRef = useRef<string | null>(null);
+  const hostSecretRef = useRef<string | undefined>(undefined);
+  const accessModeRef = useRef<'public' | 'private_free' | 'paid'>('public');
+
+  const isAdminUser = isMasterAdmin(user);
 
   const [isMediaReady, setIsMediaReady] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -118,6 +130,26 @@ export default function BroadcastStudio() {
   const [broadcastDuration, setBroadcastDuration] = useState(0);
   const [liveViewers, setLiveViewers] = useState(1);
   const [capturedThumbnail, setCapturedThumbnail] = useState<string | null>(null);
+
+  // Private / Paid Event Broadcast State
+  const [broadcastAccessMode, setBroadcastAccessMode] = useState<'public' | 'private_free' | 'paid'>('public');
+  const [selectedEventId, setSelectedEventId] = useState<string>('');
+  const [adminEvents, setAdminEvents] = useState<
+    Array<{
+      id: string;
+      title: string;
+      streamer: string;
+      category: string;
+      description?: string;
+      thumbnailUrl?: string;
+      accessMode: 'private_free' | 'paid';
+      priceArs: number;
+      scheduledAt: string;
+      status: string;
+    }>
+  >([]);
+  const [privateSharePass, setPrivateSharePass] = useState<string>('');
+  const [generatingPass, setGeneratingPass] = useState(false);
 
   // Form Data
   const [formData, setFormData] = useState({
@@ -140,6 +172,76 @@ export default function BroadcastStudio() {
 
   // Active other studio broadcasts in progress
   const [activeOtherBroadcast, setActiveOtherBroadcast] = useState<{ id: string; streamer: string; title: string; category: string } | null>(null);
+
+  const getSyncHostAuth = (): StudioRequestAuth => ({
+    hostControlSecret: hostSecretRef.current,
+  });
+
+  const buildStudioHostAuth = async (): Promise<StudioRequestAuth> => {
+    let idToken: string | undefined;
+    if (user && isAdminUser) {
+      try {
+        idToken = await user.getIdToken();
+      } catch {}
+    }
+    return {
+      hostControlSecret: hostSecretRef.current,
+      idToken,
+    };
+  };
+
+  // Load scheduled/private Admin events and support ?eventId=... preselection
+  useEffect(() => {
+    if (!user || !isAdminUser) {
+      setAdminEvents([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/admin/events', {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const eventsList = Array.isArray(data?.events)
+          ? data.events.filter((ev: any) => ev && ev.status !== 'ended' && ev.status !== 'cancelled' && !ev.ephemeralStudio)
+          : [];
+        if (cancelled) return;
+        setAdminEvents(eventsList);
+
+        if (typeof window !== 'undefined') {
+          const urlEventId = new URLSearchParams(window.location.search).get('eventId') || '';
+          if (urlEventId) {
+            const matched = eventsList.find((ev: any) => ev.id === urlEventId);
+            if (matched) {
+              setSelectedEventId(matched.id);
+              setBroadcastAccessMode(matched.accessMode);
+              setFormData((prev) => ({
+                ...prev,
+                streamer: matched.streamer || prev.streamer,
+                title: matched.title || prev.title,
+                category: matched.category || prev.category,
+                description: matched.description || '',
+              }));
+              if (matched.thumbnailUrl) {
+                setCapturedThumbnail(matched.thumbnailUrl);
+              }
+              if (matched.accessMode === 'private_free' && Array.isArray(data?.passes)) {
+                const firstPass = data.passes.find((p: any) => p.eventId === matched.id && !p.revoked);
+                if (firstPass?.code) setPrivateSharePass(firstPass.code);
+              }
+            }
+          }
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isAdminUser]);
 
   useEffect(() => {
     let isCancelled = false;
@@ -209,7 +311,7 @@ export default function BroadcastStudio() {
         canvas.toBlob(
           (blob) => {
             if (blob && relayBroadcastIdRef.current === targetBroadcastId) {
-              pushRelayFrame(targetBroadcastId, blob);
+              pushRelayFrame(targetBroadcastId, blob, getSyncHostAuth());
             }
           },
           'image/jpeg',
@@ -283,7 +385,15 @@ export default function BroadcastStudio() {
           const isKeyframe = isFirstChunkOfThisRecorder;
           isFirstChunkOfThisRecorder = false;
 
-          pushRelayChunk(targetBroadcastId, sessionId, currentSeq, actualMime, ev.data, isKeyframe).then((res) => {
+          pushRelayChunk(
+            targetBroadcastId,
+            sessionId,
+            currentSeq,
+            actualMime,
+            ev.data,
+            isKeyframe,
+            getSyncHostAuth()
+          ).then((res) => {
             if (res?.needsUniversalFallback) {
               const wasActive = Date.now() < relayNeedsUniversalRef.current;
               relayNeedsUniversalRef.current = Date.now() + 15000;
@@ -485,7 +595,7 @@ export default function BroadcastStudio() {
               if (sampleQueue.length >= targetSamples) {
                 const pcm = new Int16Array(sampleQueue.splice(0, targetSamples));
                 const wavBuf = encodeWavMono16(pcm, outRate);
-                pushRelayAudio(targetId, new Blob([wavBuf], { type: 'audio/wav' }));
+                pushRelayAudio(targetId, new Blob([wavBuf], { type: 'audio/wav' }), getSyncHostAuth());
               }
             };
 
@@ -661,98 +771,166 @@ export default function BroadcastStudio() {
       }
     }
 
-    const finalStreamer = formData.streamer.trim() || user?.displayName || 'Mi Canal en Vivo';
-    const finalTitle = formData.title.trim() || 'Transmisión en Vivo desde el Estudio';
+    const selectedEvent = selectedEventId
+      ? adminEvents.find((ev) => ev.id === selectedEventId)
+      : undefined;
+    const effectiveAccessMode: 'public' | 'private_free' | 'paid' = selectedEvent
+      ? selectedEvent.accessMode
+      : broadcastAccessMode;
+
+    if (effectiveAccessMode === 'paid' && !selectedEvent) {
+      toast({
+        title: 'Selecciona un Evento Pago',
+        description: 'Crea primero el evento con fecha e importe desde el Panel Admin -> Eventos y Pagos.',
+      });
+      return;
+    }
+
+    const finalStreamer =
+      selectedEvent?.streamer || formData.streamer.trim() || user?.displayName || 'Mi Canal en Vivo';
+    const finalTitle =
+      selectedEvent?.title || formData.title.trim() || 'Transmisión en Vivo desde el Estudio';
 
     const snapshot = captureVideoSnapshot();
-    setCapturedThumbnail(snapshot);
+    const effectiveThumb = selectedEvent?.thumbnailUrl || snapshot;
+    setCapturedThumbnail(effectiveThumb);
 
-    const generatedId = 'studio_streamflix_live';
-    const cleanId = generatedId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const requestedBroadcastId = selectedEvent
+      ? selectedEvent.id
+      : effectiveAccessMode === 'public'
+        ? 'studio_streamflix_live'
+        : undefined;
+
+    const cleanId = (requestedBroadcastId || `priv_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
     const sessionNonce = Math.random().toString(36).slice(2, 8);
     const sessionPeerId = `sf_host_${cleanId}_${sessionNonce}`;
-    const roomPeerId = `sf_room_${cleanId}`;
+    const roomPeerId = effectiveAccessMode === 'public' ? `sf_room_${cleanId}` : undefined;
 
     hostPeerIdRef.current = sessionPeerId;
     roomPeerIdRef.current = roomPeerId;
+    accessModeRef.current = effectiveAccessMode;
 
     const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const hostAuth = await buildStudioHostAuth();
 
-    // 1. Register on local server & global cloud discovery
-    const serverBroadcast = await startStudioBroadcast({
-      id: generatedId,
-      title: finalTitle,
-      streamer: finalStreamer,
-      category: formData.category,
-      description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
-      thumbnailUrl: snapshot,
-      hostOrigin: currentOrigin,
-      hostPeerId: sessionPeerId,
-      roomPeerId,
-    });
+    // 1. Register on local server (& global cloud discovery only if public)
+    const serverBroadcast = await startStudioBroadcast(
+      {
+        id: requestedBroadcastId,
+        title: finalTitle,
+        streamer: finalStreamer,
+        category: selectedEvent?.category || formData.category,
+        description:
+          selectedEvent?.description ||
+          formData.description.trim() ||
+          'Transmisión en vivo desde el Estudio StreamFLIX',
+        thumbnailUrl: effectiveThumb,
+        hostOrigin: currentOrigin,
+        hostPeerId: sessionPeerId,
+        roomPeerId,
+        accessMode: effectiveAccessMode,
+      },
+      hostAuth
+    );
 
-    const docId = serverBroadcast?.id || generatedId;
+    if (!serverBroadcast) {
+      toast({
+        variant: 'destructive',
+        title: 'No se pudo iniciar la señal',
+        description:
+          effectiveAccessMode !== 'public' && !isAdminUser
+            ? 'Inicia sesión como administrador para transmitir eventos.'
+            : 'Verifica la conexión con el servidor e intenta nuevamente.',
+      });
+      return;
+    }
 
-    // Save locally for same-browser instant detection
-    const localBroadcastData = {
-      id: docId,
-      title: finalTitle,
-      streamer: finalStreamer,
-      category: formData.category,
-      description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
-      viewerCount: 1,
-      thumbnailUrl: snapshot,
-      platform: 'WebRTC',
-      isWebRTC: true,
-      broadcastType: 'studio_webrtc',
-      status: 'published',
-      situation: 'live',
-      isLive: true,
-      hostOrigin: currentOrigin,
-      hostPeerId: sessionPeerId,
-      roomPeerId,
-      lastHeartbeat: Date.now(),
-    };
-    try {
-      localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(localBroadcastData));
-    } catch {}
+    hostSecretRef.current = serverBroadcast.hostControlSecret;
+    const docId = serverBroadcast.id;
+    if (serverBroadcast.initialPassCode) {
+      setPrivateSharePass(serverBroadcast.initialPassCode);
+    } else if (effectiveAccessMode === 'public') {
+      setPrivateSharePass('');
+    }
 
-    // 2. Optional Firestore sync
-    try {
-      if (firestore) {
-        await setDoc(doc(firestore, 'streams', docId), {
-          id: docId,
-          title: finalTitle,
-          streamer: finalStreamer,
-          category: formData.category,
-          description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
-          viewerCount: 1,
-          tags: ['En Vivo', 'Estudio', 'WebRTC', formData.category],
-          thumbnailUrl: snapshot,
-          platform: 'WebRTC',
-          isWebRTC: true,
-          broadcastType: 'studio_webrtc',
-          status: 'published',
-          situation: 'live',
-          hostOrigin: currentOrigin,
-          hostPeerId: sessionPeerId,
-          roomPeerId,
-          lastHeartbeat: Date.now(),
-          startedAt: serverTimestamp(),
-          ownerId: user?.uid || 'studio-host',
-          featured: true,
-        }, { merge: true }).catch((err) => {
-          console.warn('Firestore studio sync skipped/failed:', err?.message || err);
-        });
-      }
-    } catch {}
+    // Save locally & Firestore ONLY for PUBLIC broadcasts (never expose private/paid streams)
+    if (effectiveAccessMode === 'public') {
+      const localBroadcastData = {
+        id: docId,
+        title: finalTitle,
+        streamer: finalStreamer,
+        category: formData.category,
+        description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
+        viewerCount: 1,
+        thumbnailUrl: effectiveThumb,
+        platform: 'WebRTC',
+        isWebRTC: true,
+        broadcastType: 'studio_webrtc',
+        status: 'published',
+        situation: 'live',
+        isLive: true,
+        accessMode: 'public',
+        hostOrigin: currentOrigin,
+        hostPeerId: sessionPeerId,
+        roomPeerId,
+        lastHeartbeat: Date.now(),
+      };
+      try {
+        localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(localBroadcastData));
+      } catch {}
+
+      try {
+        if (firestore) {
+          await setDoc(
+            doc(firestore, 'streams', docId),
+            {
+              id: docId,
+              title: finalTitle,
+              streamer: finalStreamer,
+              category: formData.category,
+              description: formData.description.trim() || 'Transmisión en vivo desde el Estudio StreamFLIX',
+              viewerCount: 1,
+              tags: ['En Vivo', 'Estudio', 'WebRTC', formData.category],
+              thumbnailUrl: effectiveThumb,
+              platform: 'WebRTC',
+              isWebRTC: true,
+              broadcastType: 'studio_webrtc',
+              status: 'published',
+              situation: 'live',
+              hostOrigin: currentOrigin,
+              hostPeerId: sessionPeerId,
+              roomPeerId,
+              lastHeartbeat: Date.now(),
+              startedAt: serverTimestamp(),
+              ownerId: user?.uid || 'studio-host',
+              featured: true,
+            },
+            { merge: true }
+          ).catch((err) => {
+            console.warn('Firestore studio sync skipped/failed:', err?.message || err);
+          });
+        }
+      } catch {}
+    } else {
+      try {
+        localStorage.removeItem('streamflix_active_studio_broadcast');
+      } catch {}
+    }
 
     setBroadcastId(docId);
     setLiveViewers(1);
     setIsBroadcasting(true);
     toast({
-      title: '🔴 ¡Estás Al Aire en StreamFLIX!',
-      description: 'Tu señal WebRTC en vivo ya está lista para conectarse desde cualquier PC.',
+      title:
+        effectiveAccessMode === 'public'
+          ? '🔴 ¡Estás Al Aire en StreamFLIX!'
+          : effectiveAccessMode === 'paid'
+            ? '🎟️ ¡Evento Pago en Vivo!'
+            : '🔒 ¡Transmisión Privada en Vivo!',
+      description:
+        effectiveAccessMode === 'public'
+          ? 'Tu señal WebRTC en vivo ya está lista en la cartelera principal.'
+          : 'La señal quedó protegida: solo ingresan espectadores autorizados.',
     });
   };
 
@@ -760,28 +938,34 @@ export default function BroadcastStudio() {
   useEffect(() => {
     if (!isBroadcasting || !broadcastId) return;
     const interval = setInterval(async () => {
-      const serverCount = await sendStudioHeartbeat(broadcastId, {
-        title: formData.title.trim() || 'Transmisión en Vivo desde el Estudio',
-        streamer: formData.streamer.trim() || user?.displayName || 'Estudio StreamFLIX',
-        category: formData.category,
-        thumbnailUrl: capturedThumbnail || '/studio-streamflix-hero.jpg',
-        hostPeerId: hostPeerIdRef.current,
-        roomPeerId: roomPeerIdRef.current,
-      });
+      const serverCount = await sendStudioHeartbeat(
+        broadcastId,
+        {
+          title: formData.title.trim() || 'Transmisión en Vivo desde el Estudio',
+          streamer: formData.streamer.trim() || user?.displayName || 'Estudio StreamFLIX',
+          category: formData.category,
+          thumbnailUrl: capturedThumbnail || '/studio-streamflix-hero.jpg',
+          hostPeerId: hostPeerIdRef.current,
+          roomPeerId: roomPeerIdRef.current,
+        },
+        getSyncHostAuth()
+      );
       const activePeers = peerConnectionsRef.current.size + peerJsCallsRef.current.size;
       const totalViewers = Math.max(1, activePeers, serverCount);
       setLiveViewers(totalViewers);
-      try {
-        const item = localStorage.getItem('streamflix_active_studio_broadcast');
-        if (item) {
-          const parsed = JSON.parse(item);
-          parsed.lastHeartbeat = Date.now();
-          parsed.viewerCount = totalViewers;
-          if (hostPeerIdRef.current) parsed.hostPeerId = hostPeerIdRef.current;
-          if (roomPeerIdRef.current) parsed.roomPeerId = roomPeerIdRef.current;
-          localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(parsed));
-        }
-      } catch {}
+      if (accessModeRef.current === 'public') {
+        try {
+          const item = localStorage.getItem('streamflix_active_studio_broadcast');
+          if (item) {
+            const parsed = JSON.parse(item);
+            parsed.lastHeartbeat = Date.now();
+            parsed.viewerCount = totalViewers;
+            if (hostPeerIdRef.current) parsed.hostPeerId = hostPeerIdRef.current;
+            if (roomPeerIdRef.current) parsed.roomPeerId = roomPeerIdRef.current;
+            localStorage.setItem('streamflix_active_studio_broadcast', JSON.stringify(parsed));
+          }
+        } catch {}
+      }
     }, 3000);
     return () => clearInterval(interval);
   }, [isBroadcasting, broadcastId]);
@@ -801,13 +985,13 @@ export default function BroadcastStudio() {
     // --- ENGINE 1: PEERJS CLOUD HOST (works across ais-dev <-> ais-pre & any PCs) ---
     const attachPeerHandlers = (peer: Peer) => {
       peer.on('connection', (conn) => {
-        if (isCancelled) {
+        if (isCancelled || accessModeRef.current !== 'public') {
           conn.close();
           return;
         }
 
         const serveViewer = () => {
-          if (isCancelled || !streamRef.current) return;
+          if (isCancelled || accessModeRef.current !== 'public' || !streamRef.current) return;
           const existing = peerJsCallsRef.current.get(conn.peer);
           if (existing) {
             try { existing.call.close(); } catch {}
@@ -879,7 +1063,7 @@ export default function BroadcastStudio() {
       });
 
       peer.on('call', (incomingCall) => {
-        if (isCancelled || !streamRef.current) {
+        if (isCancelled || accessModeRef.current !== 'public' || !streamRef.current) {
           incomingCall.close();
           return;
         }
@@ -971,9 +1155,11 @@ export default function BroadcastStudio() {
     };
 
     initSessionPeer();
-    tryClaimRoomPeer();
+    if (accessModeRef.current === 'public') {
+      tryClaimRoomPeer();
+    }
     const roomRetryInterval = setInterval(() => {
-      if (!isCancelled && !roomPeerRef.current) {
+      if (!isCancelled && accessModeRef.current === 'public' && !roomPeerRef.current) {
         tryClaimRoomPeer();
       }
     }, 3500);
@@ -1017,7 +1203,7 @@ export default function BroadcastStudio() {
               });
             } catch {}
             if (answerSent) {
-              sendCandidate(broadcastId, viewerId, 'host', candJson);
+              sendCandidate(broadcastId, viewerId, 'host', candJson, undefined, getSyncHostAuth());
             } else {
               queuedHostCandidates.push(candJson);
             }
@@ -1083,17 +1269,17 @@ export default function BroadcastStudio() {
 
         const initialHostCands = queuedHostCandidates.splice(0, queuedHostCandidates.length);
         answerSent = true;
-        await sendHostAnswer(broadcastId, viewerId, answerPayload, initialHostCands);
+        await sendHostAnswer(broadcastId, viewerId, answerPayload, initialHostCands, getSyncHostAuth());
 
         // Flush any candidates generated during sendHostAnswer await
         while (queuedHostCandidates.length > 0) {
           const c = queuedHostCandidates.shift();
-          if (c) sendCandidate(broadcastId, viewerId, 'host', c);
+          if (c) sendCandidate(broadcastId, viewerId, 'host', c, undefined, getSyncHostAuth());
         }
 
         const candInterval = setInterval(async () => {
           if (isCancelled || pc.connectionState === 'closed') return;
-          const viewerCands = await getCandidates(broadcastId, viewerId, 'host');
+          const viewerCands = await getCandidates(broadcastId, viewerId, 'host', undefined, getSyncHostAuth());
           for (const cand of viewerCands) {
             const key = JSON.stringify(cand);
             if (addedViewerCandidates.has(key)) continue;
@@ -1147,7 +1333,7 @@ export default function BroadcastStudio() {
 
     const pollInterval = setInterval(async () => {
       if (isCancelled) return;
-      const offers = await pollBroadcasterOffers(broadcastId);
+      const offers = await pollBroadcasterOffers(broadcastId, getSyncHostAuth());
       for (const { viewerId, viewerPeerId, offer } of offers) {
         handleNewViewerOffer(viewerId, offer);
         if (viewerPeerId) {
@@ -1176,7 +1362,10 @@ export default function BroadcastStudio() {
       } catch {}
       try {
         if (navigator.sendBeacon) {
-          const blob = new Blob([JSON.stringify({ broadcastId })], { type: 'application/json' });
+          const blob = new Blob(
+            [JSON.stringify({ broadcastId, hostControlSecret: hostSecretRef.current })],
+            { type: 'application/json' }
+          );
           navigator.sendBeacon('/api/studio/stop', blob);
         }
       } catch {}
@@ -1240,8 +1429,9 @@ export default function BroadcastStudio() {
       try {
         localStorage.removeItem('streamflix_active_studio_broadcast');
       } catch {}
-      await stopStudioBroadcast(broadcastId);
-      if (firestore) {
+      const hostAuth = await buildStudioHostAuth();
+      await stopStudioBroadcast(broadcastId, hostAuth);
+      if (firestore && accessModeRef.current === 'public') {
         try {
           await updateDoc(doc(firestore, 'streams', broadcastId), {
             situation: 'offline',
@@ -1251,11 +1441,46 @@ export default function BroadcastStudio() {
       }
     }
 
+    hostSecretRef.current = undefined;
     setIsBroadcasting(false);
     toast({
       title: 'Transmisión Finalizada',
       description: `Transmitiste durante ${formatTime(broadcastDuration)} minutos.`,
     });
+  };
+
+  const handleGeneratePrivatePass = async () => {
+    if (!broadcastId || !user || !isAdminUser) return;
+    setGeneratingPass(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(broadcastId)}/passes`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ quantity: 1, guestName: 'Invitación desde Estudio' }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const code = data?.passes?.[0]?.code;
+        if (code) {
+          setPrivateSharePass(code);
+          const url = `${window.location.origin}/stream/${broadcastId}?pass=${encodeURIComponent(code)}`;
+          try {
+            await navigator.clipboard.writeText(url);
+            toast({ title: `Código ${code} generado y copiado`, description: 'Listo para enviar a tu invitado.' });
+          } catch {
+            toast({ title: `Código ${code} generado` });
+          }
+        }
+      }
+    } catch {
+      toast({ variant: 'destructive', title: 'No se pudo generar el código' });
+    } finally {
+      setGeneratingPass(false);
+    }
   };
 
   // Format Duration seconds to HH:MM:SS
@@ -1658,6 +1883,103 @@ export default function BroadcastStudio() {
 
                 {!isBroadcasting ? (
                   <form onSubmit={handleStartBroadcast} className="space-y-4">
+                    {/* MODO DE ACCESO / PRIVACIDAD */}
+                    <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                      <label className="block text-[10px] font-black uppercase tracking-widest text-zinc-400">
+                        Visibilidad y Acceso
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedEventId('');
+                            setBroadcastAccessMode('public');
+                          }}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            broadcastAccessMode === 'public' && !selectedEventId
+                              ? 'bg-emerald-500/15 border-emerald-500/60 text-white'
+                              : 'bg-zinc-900/70 border-white/10 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs font-bold">
+                            <Globe className="w-3.5 h-3.5 text-emerald-400" /> Pública
+                          </div>
+                          <span className="text-[10px] text-zinc-400 block mt-0.5">Visible en cartelera</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedEventId('');
+                            setBroadcastAccessMode('private_free');
+                          }}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            broadcastAccessMode === 'private_free' && !selectedEventId
+                              ? 'bg-amber-500/15 border-amber-500/60 text-white'
+                              : 'bg-zinc-900/70 border-white/10 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs font-bold">
+                            <Lock className="w-3.5 h-3.5 text-amber-400" /> Privada Gratis
+                          </div>
+                          <span className="text-[10px] text-zinc-400 block mt-0.5">Solo con link / código</span>
+                        </button>
+                      </div>
+
+                      {isAdminUser && (
+                        <div className="pt-2 border-t border-white/10 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1">
+                              <Ticket className="w-3 h-3 text-[#e50914]" /> Evento Programado / Pago
+                            </span>
+                            <Link
+                              href="/admin"
+                              className="text-[10px] font-semibold text-[#e50914] hover:underline"
+                            >
+                              Gestionar en Admin
+                            </Link>
+                          </div>
+                          {adminEvents.length > 0 ? (
+                            <select
+                              value={selectedEventId}
+                              onChange={(e) => {
+                                const evId = e.target.value;
+                                setSelectedEventId(evId);
+                                if (!evId) {
+                                  setBroadcastAccessMode('public');
+                                  return;
+                                }
+                                const ev = adminEvents.find((item) => item.id === evId);
+                                if (ev) {
+                                  setBroadcastAccessMode(ev.accessMode);
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    streamer: ev.streamer,
+                                    title: ev.title,
+                                    category: ev.category,
+                                    description: ev.description || '',
+                                  }));
+                                }
+                              }}
+                              className="w-full bg-zinc-900 border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-primary"
+                            >
+                              <option value="">-- Transmisión libre (sin evento previo) --</option>
+                              {adminEvents.map((ev) => (
+                                <option key={ev.id} value={ev.id}>
+                                  {ev.accessMode === 'paid'
+                                    ? `🎟️ Pago ($${ev.priceArs} ARS) — ${ev.title}`
+                                    : `🔒 Privado — ${ev.title}`}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <p className="text-[11px] text-zinc-500">
+                              Para eventos con cobro por Mercado Pago, créalos en Admin -&gt; Eventos y Pagos.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div>
                       <label className="block text-xs font-black uppercase tracking-widest text-zinc-400 mb-1.5">
                         Nombre del Canal / Host
@@ -1719,7 +2041,12 @@ export default function BroadcastStudio() {
                       type="submit"
                       className="w-full h-14 bg-red-600 hover:bg-red-700 text-white font-black uppercase tracking-[0.2em] rounded-2xl shadow-[0_0_30px_rgba(255,0,0,0.5)] transition-all flex items-center justify-center gap-3 cursor-pointer active:scale-95 text-xs sm:text-sm"
                     >
-                      <Radio className="h-5 w-5 animate-pulse" /> INICIAR TRANSMISIÓN EN VIVO
+                      <Radio className="h-5 w-5 animate-pulse" />{' '}
+                      {broadcastAccessMode === 'paid'
+                        ? 'INICIAR EVENTO PAGO'
+                        : broadcastAccessMode === 'private_free'
+                          ? 'INICIAR VIVO PRIVADO'
+                          : 'INICIAR TRANSMISIÓN EN VIVO'}
                     </button>
                   </form>
                 ) : (
@@ -1727,7 +2054,12 @@ export default function BroadcastStudio() {
                   <div className="space-y-6">
                     <div className="p-4 rounded-2xl bg-red-600/10 border border-red-600/30 text-center space-y-2">
                       <div className="flex items-center justify-center gap-2 text-red-500 font-black uppercase tracking-widest text-xs animate-pulse">
-                        <span className="w-2.5 h-2.5 rounded-full bg-red-600" /> SEÑAL AL AIRE
+                        <span className="w-2.5 h-2.5 rounded-full bg-red-600" />{' '}
+                        {accessModeRef.current === 'paid'
+                          ? 'EVENTO PAGO AL AIRE'
+                          : accessModeRef.current === 'private_free'
+                            ? 'VIVO PRIVADO AL AIRE'
+                            : 'SEÑAL AL AIRE'}
                       </div>
                       <h4 className="text-lg font-black text-white">{formData.title}</h4>
                       <p className="text-zinc-400 text-xs">Por {formData.streamer} • {formData.category}</p>
@@ -1744,9 +2076,62 @@ export default function BroadcastStudio() {
                       </div>
                     </div>
 
+                    {/* Acceso / Invitación para transmisiones Privadas o Pagas */}
+                    {accessModeRef.current !== 'public' && broadcastId && (
+                      <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4" />
+                            {accessModeRef.current === 'paid' ? 'Acceso Pago / Cortesía' : 'Acceso Privado por Código'}
+                          </span>
+                          {isAdminUser && (
+                            <button
+                              type="button"
+                              onClick={handleGeneratePrivatePass}
+                              disabled={generatingPass}
+                              className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" /> {generatingPass ? 'Generando...' : 'Nuevo código'}
+                            </button>
+                          )}
+                        </div>
+                        {privateSharePass ? (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between bg-black/50 border border-white/10 rounded-xl px-3 py-2">
+                              <span className="text-xs font-mono font-bold text-white tracking-wider">{privateSharePass}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(privateSharePass);
+                                  toast({ title: 'Código copiado' });
+                                }}
+                                className="text-[11px] text-amber-300 hover:text-white font-semibold cursor-pointer"
+                              >
+                                Copiar código
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-zinc-300">
+                              Cada código habilita 1 pantalla simultánea. El enlace directo ya incluye el pase.
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-zinc-300">
+                            {accessModeRef.current === 'paid'
+                              ? 'Los espectadores abonan con Mercado Pago desde el link del evento o ingresan con código de cortesía.'
+                              : 'Genera un código o copia el enlace desde el panel Admin para invitar a un espectador.'}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {/* Copiar Link */}
                     {(() => {
-                      const hpParam = hostPeerIdRef.current ? `?hp=${encodeURIComponent(hostPeerIdRef.current)}` : '';
+                      const hpParam =
+                        accessModeRef.current === 'public' && hostPeerIdRef.current
+                          ? `?hp=${encodeURIComponent(hostPeerIdRef.current)}`
+                          : privateSharePass
+                            ? `?pass=${encodeURIComponent(privateSharePass)}`
+                            : '';
                       const shareUrl =
                         typeof window !== 'undefined' && broadcastId
                           ? `${window.location.origin}/stream/${broadcastId}${hpParam}`
@@ -1756,11 +2141,15 @@ export default function BroadcastStudio() {
                       return (
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 block">
-                            Enlace para compartir con espectadores (otra PC / celular):
+                            {accessModeRef.current === 'paid'
+                              ? 'Link público del evento (lleva a Checkout Mercado Pago):'
+                              : accessModeRef.current === 'private_free'
+                                ? 'Link de acceso privado (compartir solo con invitados):'
+                                : 'Enlace para compartir con espectadores (otra PC / celular):'}
                           </span>
                           {isPrivateDev && (
                             <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 leading-relaxed">
-                              Estás en el editor privado (<code>ais-dev</code>). Para que un celular u otra PC externa pueda ver el vivo, abre <strong>/broadcast</strong> desde tu dominio público publicado (por ejemplo tu URL compartida o dominio propio).
+                              Estás en el editor privado (<code>ais-dev</code>). Para que un celular u otra PC externa pueda ver el vivo, abre <strong>/broadcast</strong> desde tu dominio público publicado.
                             </p>
                           )}
                           <div className="flex items-center gap-2">
@@ -1793,18 +2182,18 @@ export default function BroadcastStudio() {
                         <Info className="w-4 h-4 shrink-0" /> ¿Cómo ver desde otra PC o celular?
                       </div>
                       <p className="text-zinc-300 text-[11px] leading-relaxed">
-                        Esta pantalla es tu <strong>Estudio de Emisión</strong>. Para que otra persona o tu otra computadora vea tu transmisión:
+                        Esta pantalla es tu <strong>Estudio de Emisión</strong>. Comparte el enlace de arriba con quienes quieras que miren desde otra computadora o celular.
                       </p>
-                      <ul className="list-disc pl-4 text-zinc-300 text-[11px] space-y-1">
-                        <li><strong>No abras el botón "Transmitir"</strong> en la otra PC (eso abriría otro estudio de emisión para una segunda cámara).</li>
-                        <li>Entra a la <strong>Página Principal (Home)</strong> de StreamFLIX en la misma URL pública donde transmites, o abre directamente <code>/stream/{broadcastId}</code>.</li>
-                      </ul>
                     </div>
 
                     {/* Ver en reproductor */}
                     {broadcastId && (
                       <Link
-                        href={`/stream/${broadcastId}`}
+                        href={
+                          privateSharePass
+                            ? `/stream/${broadcastId}?pass=${encodeURIComponent(privateSharePass)}`
+                            : `/stream/${broadcastId}`
+                        }
                         target="_blank"
                         className="w-full h-11 bg-white/10 hover:bg-white/20 text-white font-black uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-2 text-xs border border-white/10"
                       >

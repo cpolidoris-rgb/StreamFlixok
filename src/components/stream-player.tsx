@@ -27,6 +27,10 @@ interface StreamPlayerProps {
   latestTitle?: string | null;
   muted?: boolean;
   onRetry?: () => void;
+  accessPass?: string;
+  viewerSessionId?: string;
+  idToken?: string;
+  onAccessDenied?: (reason: string) => void;
 }
 
 export default function StreamPlayer({
@@ -40,6 +44,10 @@ export default function StreamPlayer({
   latestTitle = null,
   muted = false,
   onRetry,
+  accessPass,
+  viewerSessionId,
+  idToken,
+  onAccessDenied,
 }: StreamPlayerProps) {
   const platform = (stream.platform || 'YouTube').toLowerCase();
   const [playLatestVod, setPlayLatestVod] = useState(false);
@@ -201,7 +209,17 @@ export default function StreamPlayer({
   }, [stream, master, platform, cleanDiscovered]);
 
   if (isWebRTC) {
-    return <WebRTCPlayer stream={stream} streamId={stream.id} muted={muted} />;
+    return (
+      <WebRTCPlayer
+        stream={stream}
+        streamId={stream.id}
+        muted={muted}
+        accessPass={accessPass}
+        viewerSessionId={viewerSessionId}
+        idToken={idToken}
+        onAccessDenied={onAccessDenied}
+      />
+    );
   }
 
   const platformLabel =

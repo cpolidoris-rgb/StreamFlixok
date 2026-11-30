@@ -31,6 +31,12 @@ import {
   Filter,
   Upload,
   Image as ImageIcon,
+  Ticket,
+  Copy,
+  KeyRound,
+  DollarSign,
+  Ban,
+  EyeOff,
 } from 'lucide-react';
 import {
   collection,
@@ -56,8 +62,56 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 
-type AdminTab = 'analytics' | 'streams' | 'studio' | 'users';
+type AdminTab = 'analytics' | 'events' | 'streams' | 'studio' | 'users';
 type DatePreset = 'today' | '7d' | '30d' | 'all' | 'custom';
+
+interface AdminEventItem {
+  id: string;
+  title: string;
+  streamer: string;
+  category: string;
+  description: string;
+  thumbnailUrl: string;
+  accessMode: 'private_free' | 'paid';
+  priceArs: number;
+  scheduledAt: string;
+  showOnHome: boolean;
+  status: 'scheduled' | 'live' | 'ended' | 'cancelled';
+  ephemeralStudio?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  isLiveNow?: boolean;
+  passesCount?: number;
+  paidTicketsCount?: number;
+  revenueArs?: number;
+}
+
+interface AdminPassItem {
+  code: string;
+  eventId: string;
+  type: 'invite' | 'paid';
+  buyerName?: string;
+  buyerEmail?: string;
+  orderId?: string;
+  revoked: boolean;
+  inUseNow?: boolean;
+  createdAt: number;
+}
+
+interface AdminOrderItem {
+  id: string;
+  eventId: string;
+  eventTitle: string;
+  buyerName: string;
+  buyerEmail: string;
+  amountArs: number;
+  currency: 'ARS';
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  mpPaymentId?: string;
+  passCode?: string;
+  createdAt: number;
+  paidAt?: number;
+}
 
 interface ActiveStudioBroadcast {
   id: string;
@@ -67,6 +121,7 @@ interface ActiveStudioBroadcast {
   viewerCount?: number;
   hasLiveRelay?: boolean;
   startedAt?: number;
+  accessMode?: 'public' | 'private_free' | 'paid';
 }
 
 interface AnalyticsSummaryResponse {
@@ -279,6 +334,39 @@ export default function AdminPage() {
   const [newStreamUrl, setNewStreamUrl] = useState('');
   const [newThumbnailUrl, setNewThumbnailUrl] = useState('');
 
+  // Eventos Privados y Pagos (Mercado Pago)
+  const [mpConfigured, setMpConfigured] = useState(false);
+  const [adminEvents, setAdminEvents] = useState<AdminEventItem[]>([]);
+  const [adminPasses, setAdminPasses] = useState<AdminPassItem[]>([]);
+  const [adminOrders, setAdminOrders] = useState<AdminOrderItem[]>([]);
+  const [loadingEvents, setLoadingEvents] = useState(false);
+  const [creatingEvent, setCreatingEvent] = useState(false);
+  const [uploadingEventCover, setUploadingEventCover] = useState(false);
+  const [eventTitle, setEventTitle] = useState('');
+  const [eventStreamer, setEventStreamer] = useState('');
+  const [eventCategory, setEventCategory] = useState('Streaming');
+  const [eventAccessMode, setEventAccessMode] = useState<'paid' | 'private_free'>('paid');
+  const [eventPriceArs, setEventPriceArs] = useState('3500');
+  const [eventScheduledAt, setEventScheduledAt] = useState(() => {
+    const d = new Date(Date.now() + 2 * 3600 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  });
+  const [eventShowOnHome, setEventShowOnHome] = useState(true);
+  const [eventThumbnailUrl, setEventThumbnailUrl] = useState('');
+  const [eventDescription, setEventDescription] = useState('');
+  const [inviteGuestName, setInviteGuestName] = useState('');
+
+  const getAdminAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    if (!user) return {};
+    try {
+      const token = await user.getIdToken();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    } catch {
+      return {};
+    }
+  }, [user]);
+
   const applyDatePreset = (preset: DatePreset) => {
     setDatePreset(preset);
     const today = getArgDateKey(0);
@@ -327,7 +415,11 @@ export default function AdminPage() {
   const fetchStudioBroadcasts = useCallback(async () => {
     setLoadingStudio(true);
     try {
-      const res = await fetch('/api/studio/active', { cache: 'no-store' });
+      const headers = await getAdminAuthHeaders();
+      const res = await fetch('/api/studio/active?includePrivate=1', {
+        cache: 'no-store',
+        headers,
+      });
       if (res.ok) {
         const data = await res.json();
         setStudioBroadcasts(Array.isArray(data?.broadcasts) ? data.broadcasts : []);
@@ -337,18 +429,43 @@ export default function AdminPage() {
     } finally {
       setLoadingStudio(false);
     }
-  }, []);
+  }, [getAdminAuthHeaders]);
+
+  const fetchAdminEvents = useCallback(async () => {
+    if (!isAdmin) return;
+    setLoadingEvents(true);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const res = await fetch('/api/admin/events', {
+        cache: 'no-store',
+        headers,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setMpConfigured(Boolean(data?.mpConfigured));
+        setAdminEvents(Array.isArray(data?.events) ? data.events : []);
+        setAdminPasses(Array.isArray(data?.passes) ? data.passes : []);
+        setAdminOrders(Array.isArray(data?.orders) ? data.orders : []);
+      }
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingEvents(false);
+    }
+  }, [isAdmin, getAdminAuthHeaders]);
 
   useEffect(() => {
     if (!isAdmin) return;
     fetchAnalytics();
     fetchStudioBroadcasts();
+    fetchAdminEvents();
     const timer = setInterval(() => {
       fetchAnalytics();
       fetchStudioBroadcasts();
+      fetchAdminEvents();
     }, 15000);
     return () => clearInterval(timer);
-  }, [isAdmin, fetchAnalytics, fetchStudioBroadcasts]);
+  }, [isAdmin, fetchAnalytics, fetchStudioBroadcasts, fetchAdminEvents]);
 
   useEffect(() => {
     if (!isAdmin || !firestore) return;
@@ -499,17 +616,190 @@ export default function AdminPage() {
 
   const handleStopStudioBroadcast = async (id: string) => {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const res = await fetch('/api/studio/stop', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
         body: JSON.stringify({ broadcastId: id }),
       });
       if (res.ok) {
         toast({ title: 'Transmisión detenida' });
         fetchStudioBroadcasts();
+        fetchAdminEvents();
       }
     } catch {
       toast({ variant: 'destructive', title: 'Error al detener transmisión' });
+    }
+  };
+
+  const handleEventCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingEventCover(true);
+    try {
+      const dataUrl = await compressThumbnailFile(file);
+      setEventThumbnailUrl(dataUrl);
+      toast({ title: 'Portada del evento cargada', description: file.name });
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: 'Error al procesar imagen',
+        description: err?.message || 'Selecciona una imagen válida.',
+      });
+    } finally {
+      setUploadingEventCover(false);
+    }
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!eventTitle.trim() || !eventStreamer.trim()) return;
+    setCreatingEvent(true);
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const scheduledIso = eventScheduledAt
+        ? new Date(eventScheduledAt).toISOString()
+        : new Date(Date.now() + 3600 * 1000).toISOString();
+      const res = await fetch('/api/admin/events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          title: eventTitle.trim(),
+          streamer: eventStreamer.trim(),
+          category: eventCategory,
+          description: eventDescription.trim(),
+          accessMode: eventAccessMode,
+          priceArs: eventAccessMode === 'paid' ? Number(eventPriceArs) : 0,
+          scheduledAt: scheduledIso,
+          showOnHome: eventShowOnHome,
+          thumbnailUrl: eventThumbnailUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast({
+          variant: 'destructive',
+          title: 'No se pudo crear el evento',
+          description: data?.error || 'Revisa los campos e intenta nuevamente.',
+        });
+        return;
+      }
+      toast({
+        title: eventAccessMode === 'paid' ? 'Evento Pago creado' : 'Evento Privado creado',
+        description: data?.initialPass?.code
+          ? `Pase inicial generado: ${data.initialPass.code}`
+          : 'Listo para promocionar y transmitir desde el Estudio.',
+      });
+      setEventTitle('');
+      setEventStreamer('');
+      setEventDescription('');
+      setEventThumbnailUrl('');
+      fetchAdminEvents();
+    } catch {
+      toast({ variant: 'destructive', title: 'Error de conexión al crear evento' });
+    } finally {
+      setCreatingEvent(false);
+    }
+  };
+
+  const handleUpdateEventPatch = async (
+    ev: AdminEventItem,
+    patch: { showOnHome?: boolean; status?: AdminEventItem['status'] }
+  ) => {
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(ev.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        toast({ title: 'Evento actualizado' });
+        fetchAdminEvents();
+      }
+    } catch {
+      toast({ variant: 'destructive', title: 'No se pudo actualizar el evento' });
+    }
+  };
+
+  const handleDeleteEvent = async (ev: AdminEventItem) => {
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(ev.id)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        toast({ title: 'Evento eliminado', description: ev.title });
+        fetchAdminEvents();
+      }
+    } catch {
+      toast({ variant: 'destructive', title: 'No se pudo eliminar el evento' });
+    }
+  };
+
+  const handleCreateInvitePass = async (eventId: string) => {
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(eventId)}/passes`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          quantity: 1,
+          guestName: inviteGuestName.trim() || 'Invitado directo',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast({ variant: 'destructive', title: 'Error al generar código', description: data?.error });
+        return;
+      }
+      const createdCode = data?.passes?.[0]?.code;
+      setInviteGuestName('');
+      if (createdCode && typeof window !== 'undefined') {
+        const directUrl = `${window.location.origin}/stream/${eventId}?pass=${encodeURIComponent(createdCode)}`;
+        try {
+          await navigator.clipboard.writeText(directUrl);
+          toast({
+            title: `Invitación ${createdCode} copiada`,
+            description: 'Enlace de acceso directo copiado al portapapeles.',
+          });
+        } catch {
+          toast({ title: `Invitación creada: ${createdCode}` });
+        }
+      }
+      fetchAdminEvents();
+    } catch {
+      toast({ variant: 'destructive', title: 'Error de red generando invitación' });
+    }
+  };
+
+  const handleRevokePass = async (code: string) => {
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const res = await fetch(`/api/admin/passes/${encodeURIComponent(code)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        toast({ title: `Código ${code} revocado` });
+        fetchAdminEvents();
+      }
+    } catch {
+      toast({ variant: 'destructive', title: 'No se pudo revocar el código' });
     }
   };
 
@@ -739,10 +1029,11 @@ export default function AdminPage() {
                   onClick={() => {
                     fetchAnalytics();
                     fetchStudioBroadcasts();
+                    fetchAdminEvents();
                   }}
                   className="h-9 px-3 text-xs border-white/15 bg-white/5 hover:bg-white/10 text-zinc-200"
                 >
-                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5', (loadingAnalytics || loadingStudio) && 'animate-spin')} />
+                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5', (loadingAnalytics || loadingStudio || loadingEvents) && 'animate-spin')} />
                   Actualizar
                 </Button>
               </div>
@@ -895,6 +1186,12 @@ export default function AdminPage() {
                   label: 'Estadísticas GEO y Canales',
                   icon: BarChart3,
                   count: analytics?.totals.totalViews ?? 0,
+                },
+                {
+                  id: 'events',
+                  label: 'Eventos y Pagos',
+                  icon: Ticket,
+                  count: adminEvents.length,
                 },
                 {
                   id: 'streams',
@@ -1505,7 +1802,466 @@ export default function AdminPage() {
               </div>
             )}
 
-            {/* TAB 2: CANALES */}
+            {/* TAB 2: EVENTOS PRIVADOS Y PAGOS (MERCADO PAGO) */}
+            {activeTab === 'events' && (
+              <div className="space-y-6">
+                {/* Estado Mercado Pago */}
+                <div
+                  className={cn(
+                    'p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3',
+                    mpConfigured
+                      ? 'bg-emerald-500/10 border-emerald-500/30'
+                      : 'bg-amber-500/10 border-amber-500/30'
+                  )}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      {mpConfigured ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                          <span className="text-emerald-300">Mercado Pago Checkout Pro Conectado</span>
+                        </>
+                      ) : (
+                        <>
+                          <KeyRound className="w-4 h-4 text-amber-400" />
+                          <span className="text-amber-300">Mercado Pago pendiente de configuración</span>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-300 leading-relaxed">
+                      {mpConfigured
+                        ? 'Los compradores abonan con tarjeta, transferencia o saldo en Mercado Pago y reciben su código único de entrada automáticamente.'
+                        : 'Para cobrar entradas reales, agrega la variable MERCADOPAGO_ACCESS_TOKEN en las variables de entorno del servidor. Mientras tanto puedes crear eventos y generar pases de invitación manuales.'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* KPIs Eventos & Ventas */}
+                {(() => {
+                  const approvedOrders = adminOrders.filter((o) => o.status === 'approved');
+                  const totalRevenue = approvedOrders.reduce((acc, o) => acc + (o.amountArs || 0), 0);
+                  const activePassesCount = adminPasses.filter((p) => !p.revoked).length;
+                  return (
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                      <div className="p-4 rounded-xl bg-zinc-950 border border-white/10">
+                        <span className="text-xs text-zinc-400">Eventos Creados</span>
+                        <div className="text-2xl font-bold mt-1 tabular-nums">{adminEvents.length}</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-zinc-950 border border-white/10">
+                        <span className="text-xs text-zinc-400">Entradas Vendidas (MP)</span>
+                        <div className="text-2xl font-bold mt-1 tabular-nums text-sky-400">{approvedOrders.length}</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-zinc-950 border border-white/10">
+                        <span className="text-xs text-zinc-400">Recaudación Total</span>
+                        <div className="text-2xl font-bold mt-1 tabular-nums text-emerald-400">
+                          ${totalRevenue.toLocaleString('es-AR')} ARS
+                        </div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-zinc-950 border border-white/10">
+                        <span className="text-xs text-zinc-400">Pases Vigentes</span>
+                        <div className="text-2xl font-bold mt-1 tabular-nums">{activePassesCount}</div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Formulario Crear Evento Privado o Pago */}
+                <form
+                  onSubmit={handleCreateEvent}
+                  className="p-5 rounded-2xl bg-zinc-950 border border-white/15 space-y-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-bold flex items-center gap-2">
+                      <Plus className="w-4 h-4 text-[#e50914]" /> Crear Evento Privado o Pago
+                    </h2>
+                    <span className="text-[11px] text-zinc-400">Horario Argentina (ART)</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    <Input
+                      required
+                      placeholder="Título del evento (ej: Show Acústico Exclusivo)"
+                      value={eventTitle}
+                      onChange={(e) => setEventTitle(e.target.value)}
+                      className="bg-white/5 border-white/10 text-xs"
+                    />
+                    <Input
+                      required
+                      placeholder="Canal / Artista / Organizador"
+                      value={eventStreamer}
+                      onChange={(e) => setEventStreamer(e.target.value)}
+                      className="bg-white/5 border-white/10 text-xs"
+                    />
+                    <select
+                      value={eventCategory}
+                      onChange={(e) => setEventCategory(e.target.value)}
+                      className="h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                    >
+                      {STREAM_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={eventAccessMode}
+                      onChange={(e) => {
+                        const mode = e.target.value as 'paid' | 'private_free';
+                        setEventAccessMode(mode);
+                        setEventShowOnHome(mode === 'paid');
+                      }}
+                      className="h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                    >
+                      <option value="paid">Evento Pago (Mercado Pago)</option>
+                      <option value="private_free">Privado Gratuito (Solo invitación)</option>
+                    </select>
+
+                    {eventAccessMode === 'paid' && (
+                      <div className="relative">
+                        <DollarSign className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <Input
+                          type="number"
+                          min="1"
+                          step="1"
+                          required
+                          placeholder="Importe en pesos ARS"
+                          value={eventPriceArs}
+                          onChange={(e) => setEventPriceArs(e.target.value)}
+                          className="pl-8 bg-white/5 border-white/10 text-xs"
+                        />
+                      </div>
+                    )}
+
+                    <input
+                      type="datetime-local"
+                      required
+                      value={eventScheduledAt}
+                      onChange={(e) => setEventScheduledAt(e.target.value)}
+                      className="h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                    />
+                  </div>
+
+                  {/* Portada del evento */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+                    <div className="flex items-center gap-3">
+                      <div className="w-24 aspect-video rounded-lg overflow-hidden bg-zinc-900 border border-white/10 shrink-0 flex items-center justify-center">
+                        {eventThumbnailUrl ? (
+                          <img src={eventThumbnailUrl} alt="Portada evento" className="w-full h-full object-cover" />
+                        ) : (
+                          <ImageIcon className="w-5 h-5 text-zinc-600" />
+                        )}
+                      </div>
+                      <div className="space-y-1.5 flex-1">
+                        <label className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-medium text-white cursor-pointer">
+                          {uploadingEventCover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-[#e50914]" />}
+                          <span>{uploadingEventCover ? 'Procesando...' : 'Subir portada del evento'}</span>
+                          <input type="file" accept="image/*" onChange={handleEventCoverUpload} className="hidden" />
+                        </label>
+                        <Input
+                          placeholder="O pega URL de portada (opcional)"
+                          value={eventThumbnailUrl.startsWith('data:') ? '' : eventThumbnailUrl}
+                          onChange={(e) => setEventThumbnailUrl(e.target.value)}
+                          className="bg-white/5 border-white/10 text-xs h-8"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <textarea
+                        rows={2}
+                        placeholder="Descripción del evento para la página de entrada..."
+                        value={eventDescription}
+                        onChange={(e) => setEventDescription(e.target.value)}
+                        className="w-full rounded-md bg-white/5 border border-white/10 px-3 py-2 text-xs text-white placeholder:text-zinc-500"
+                      />
+                      <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={eventShowOnHome}
+                          onChange={(e) => setEventShowOnHome(e.target.checked)}
+                          className="rounded border-white/20"
+                        />
+                        Mostrar tarjeta promocional en Portada Principal (recomendado para Eventos Pagos)
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end">
+                    <Button
+                      type="submit"
+                      disabled={creatingEvent || uploadingEventCover}
+                      className="h-10 px-6 text-xs font-semibold bg-[#e50914] hover:bg-[#c80812]"
+                    >
+                      {creatingEvent ? 'Creando evento...' : 'Crear Evento'}
+                    </Button>
+                  </div>
+                </form>
+
+                {/* Lista de Eventos */}
+                <div className="space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <h2 className="text-sm font-bold">Eventos Programados y Privados ({adminEvents.length})</h2>
+                    <Input
+                      placeholder="Nombre opcional para próxima invitación (ej: Juan Pérez)"
+                      value={inviteGuestName}
+                      onChange={(e) => setInviteGuestName(e.target.value)}
+                      className="sm:max-w-xs bg-zinc-950 border-white/10 text-xs h-8"
+                    />
+                  </div>
+
+                  {adminEvents.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-zinc-950 border border-white/10 text-center text-xs text-zinc-400">
+                      Todavía no creaste eventos pagos ni privados. Usa el formulario superior para programar uno.
+                    </div>
+                  ) : (
+                    adminEvents.map((ev) => {
+                      const thumb = normalizeImageUrl(ev.thumbnailUrl);
+                      return (
+                        <div
+                          key={ev.id}
+                          className="p-4 rounded-xl bg-zinc-950 border border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div className="w-24 h-14 rounded-lg overflow-hidden bg-zinc-900 border border-white/10 shrink-0 flex items-center justify-center">
+                              {thumb ? (
+                                <img src={thumb} alt={ev.title} className="w-full h-full object-cover" />
+                              ) : (
+                                <Ticket className="w-5 h-5 text-zinc-600" />
+                              )}
+                            </div>
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-semibold text-sm text-white truncate">{ev.title}</span>
+                                {ev.accessMode === 'paid' ? (
+                                  <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold">
+                                    ${ev.priceArs.toLocaleString('es-AR')} ARS
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">
+                                    Privado Gratis
+                                  </span>
+                                )}
+                                <span
+                                  className={cn(
+                                    'text-[11px] px-2 py-0.5 rounded font-medium',
+                                    ev.isLiveNow || ev.status === 'live'
+                                      ? 'bg-red-500/20 text-red-300'
+                                      : ev.status === 'ended'
+                                        ? 'bg-zinc-700/50 text-zinc-400'
+                                        : 'bg-sky-500/15 text-sky-300'
+                                  )}
+                                >
+                                  {ev.isLiveNow || ev.status === 'live'
+                                    ? 'En Vivo Ahora'
+                                    : ev.status === 'ended'
+                                      ? 'Finalizado'
+                                      : 'Programado'}
+                                </span>
+                                {ev.showOnHome && (
+                                  <span className="text-[10px] px-2 py-0.5 rounded bg-white/10 text-zinc-200">
+                                    En Portada
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-zinc-400 truncate">
+                                {ev.streamer} • {formatDateTimeArg(new Date(ev.scheduledAt).getTime())} ART •{' '}
+                                {ev.passesCount || 0} pases • {ev.paidTicketsCount || 0} pagos (${(ev.revenueArs || 0).toLocaleString('es-AR')} ARS)
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap shrink-0">
+                            <Button
+                              size="sm"
+                              asChild
+                              className="h-8 px-3 text-xs bg-[#e50914] hover:bg-[#c80812] text-white"
+                            >
+                              <Link href={`/broadcast?eventId=${encodeURIComponent(ev.id)}`}>
+                                <Radio className="w-3.5 h-3.5 mr-1.5" /> Transmitir este evento
+                              </Link>
+                            </Button>
+
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleCreateInvitePass(ev.id)}
+                              className="h-8 px-2.5 text-xs border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                            >
+                              <KeyRound className="w-3.5 h-3.5 mr-1" /> Invitación
+                            </Button>
+
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                const url = `${window.location.origin}/stream/${ev.id}`;
+                                navigator.clipboard.writeText(url);
+                                toast({ title: 'Enlace del evento copiado' });
+                              }}
+                              className="h-8 px-2.5 text-xs border-white/10 bg-white/5 hover:bg-white/10"
+                              title="Copiar enlace de entrada"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </Button>
+
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleUpdateEventPatch(ev, { showOnHome: !ev.showOnHome })}
+                              className="h-8 px-2.5 text-xs border-white/10 bg-white/5 hover:bg-white/10"
+                            >
+                              {ev.showOnHome ? <EyeOff className="w-3.5 h-3.5 mr-1" /> : <Eye className="w-3.5 h-3.5 mr-1" />}
+                              {ev.showOnHome ? 'Ocultar Home' : 'Promocionar'}
+                            </Button>
+
+                            {ev.status !== 'ended' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => handleUpdateEventPatch(ev, { status: 'ended' })}
+                                className="h-8 px-2.5 text-xs border-white/10 bg-white/5 hover:bg-white/10"
+                              >
+                                Finalizar
+                              </Button>
+                            )}
+
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleDeleteEvent(ev)}
+                              className="h-8 px-2.5 text-xs border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-500/20"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Códigos Emitidos + Ventas Mercado Pago */}
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                  <div className="p-5 rounded-2xl bg-zinc-950 border border-white/10 space-y-3">
+                    <h3 className="text-sm font-bold flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-amber-400" /> Códigos de Acceso Emitidos ({adminPasses.length})
+                    </h3>
+                    {adminPasses.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-4">No se emitieron códigos todavía.</p>
+                    ) : (
+                      <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                        {adminPasses.map((p) => {
+                          const ev = adminEvents.find((item) => item.id === p.eventId);
+                          return (
+                            <div
+                              key={p.code}
+                              className="p-3 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono font-bold text-white">{p.code}</span>
+                                  <span
+                                    className={cn(
+                                      'text-[10px] px-1.5 py-0.5 rounded font-semibold',
+                                      p.type === 'paid' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500/20 text-sky-300'
+                                    )}
+                                  >
+                                    {p.type === 'paid' ? 'Pago MP' : 'Invitación'}
+                                  </span>
+                                  {p.revoked ? (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-300">Revocado</span>
+                                  ) : p.inUseNow ? (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">En uso ahora</span>
+                                  ) : (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">Disponible</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-zinc-400 truncate">
+                                  {ev?.title || p.eventId} • {p.buyerName || 'Invitado'} {p.buyerEmail ? `(${p.buyerEmail})` : ''}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {!p.revoked && (
+                                  <>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => {
+                                        const url = `${window.location.origin}/stream/${p.eventId}?pass=${encodeURIComponent(p.code)}`;
+                                        navigator.clipboard.writeText(url);
+                                        toast({ title: 'Enlace con código copiado' });
+                                      }}
+                                      className="h-7 px-2 text-[11px] border-white/10 bg-white/5"
+                                    >
+                                      <Copy className="w-3 h-3" />
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => handleRevokePass(p.code)}
+                                      className="h-7 px-2 text-[11px] border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-500/20"
+                                      title="Revocar código"
+                                    >
+                                      <Ban className="w-3 h-3" />
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-5 rounded-2xl bg-zinc-950 border border-white/10 space-y-3">
+                    <h3 className="text-sm font-bold flex items-center gap-2">
+                      <DollarSign className="w-4 h-4 text-emerald-400" /> Órdenes Mercado Pago ({adminOrders.length})
+                    </h3>
+                    {adminOrders.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-4">Aún no hay intentos ni cobros registrados.</p>
+                    ) : (
+                      <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                        {adminOrders.map((o) => (
+                          <div
+                            key={o.id}
+                            className="p-3 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-semibold text-white truncate">{o.buyerName}</span>
+                                <span className="text-emerald-300 font-semibold">${o.amountArs.toLocaleString('es-AR')} ARS</span>
+                                <span
+                                  className={cn(
+                                    'text-[10px] px-1.5 py-0.5 rounded font-semibold',
+                                    o.status === 'approved'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : o.status === 'pending'
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : 'bg-red-500/20 text-red-300'
+                                  )}
+                                >
+                                  {o.status === 'approved' ? 'Aprobado' : o.status === 'pending' ? 'Pendiente' : 'Rechazado'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-zinc-400 truncate">
+                                {o.eventTitle} • {o.buyerEmail} {o.passCode ? `• Pase: ${o.passCode}` : ''}
+                              </div>
+                            </div>
+                            <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
+                              {formatDateTimeArg(o.paidAt || o.createdAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: CANALES */}
             {activeTab === 'streams' && (
               <div className="space-y-4">
                 <div className="flex flex-col sm:flex-row gap-3 justify-between">
@@ -1719,9 +2475,19 @@ export default function AdminPage() {
                           />
                         </div>
                         <div className="space-y-1 min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
                             <span className="font-semibold text-sm truncate">{b.streamer || b.id}</span>
+                            {b.accessMode === 'paid' && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold">
+                                Evento Pago
+                              </span>
+                            )}
+                            {b.accessMode === 'private_free' && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">
+                                Privado
+                              </span>
+                            )}
                             {b.hasLiveRelay && (
                               <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
                                 Relay HTTPS Activo

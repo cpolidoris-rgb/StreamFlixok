@@ -48,6 +48,12 @@ export type Stream = {
   hostOrigin?: string;
   hostPeerId?: string;
   roomPeerId?: string;
+  accessMode?: 'public' | 'private_free' | 'paid';
+  isPrivate?: boolean;
+  priceArs?: number;
+  scheduledAt?: string;
+  showOnHome?: boolean;
+  eventStatus?: 'scheduled' | 'live' | 'ended' | 'cancelled';
   startedAt?: Timestamp;
   lastOnlineAt?: Timestamp;
 };

@@ -27,6 +27,10 @@ interface WebRTCPlayerProps {
   stream: Stream;
   streamId: string;
   muted?: boolean;
+  accessPass?: string;
+  viewerSessionId?: string;
+  idToken?: string;
+  onAccessDenied?: (reason: string) => void;
 }
 
 function base64ToUint8Array(b64: string): Uint8Array {
@@ -39,7 +43,15 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
-export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCPlayerProps) {
+export default function WebRTCPlayer({
+  stream,
+  streamId,
+  muted = true,
+  accessPass,
+  viewerSessionId,
+  idToken,
+  onAccessDenied,
+}: WebRTCPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const viewerPeerRef = useRef<Peer | null>(null);
@@ -159,9 +171,19 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     let waitTimeout: any = null;
     let bc: BroadcastChannel | null = null;
 
-    const viewerId = 'viewer_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+    const viewerId =
+      viewerSessionId ||
+      'viewer_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+    const studioAuth = { accessPass, viewerSessionId: viewerId, idToken };
     const cleanId = streamId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const fallbackRoomPeerId = `sf_room_${cleanId}`;
+    const isProtectedStream = Boolean(
+      stream.accessMode === 'private_free' ||
+        stream.accessMode === 'paid' ||
+        stream.isPrivate ||
+        streamId.startsWith('evt_') ||
+        streamId.startsWith('studio_priv_')
+    );
+    const fallbackRoomPeerId = isProtectedStream ? '' : `sf_room_${cleanId}`;
 
     if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
       try {
@@ -276,7 +298,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
               { type: pcRef.current.localDescription.type, sdp: pcRef.current.localDescription.sdp },
               undefined,
               undefined,
-              assignedId
+              assignedId,
+              studioAuth
             );
           }
           const primaryTarget = initialHostPeerId || initialRoomPeerId || fallbackRoomPeerId;
@@ -376,7 +399,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
               });
             } catch {}
             if (offerSent) {
-              sendCandidate(streamId, viewerId, 'viewer', candJson);
+              sendCandidate(streamId, viewerId, 'viewer', candJson, undefined, studioAuth);
             } else {
               queuedViewerCandidates.push(candJson);
             }
@@ -405,11 +428,19 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
         const initialCandidates = queuedViewerCandidates.splice(0, queuedViewerCandidates.length);
         offerSent = true;
-        await sendViewerOffer(streamId, viewerId, offerPayload, undefined, initialCandidates, viewerPeerId);
+        await sendViewerOffer(
+          streamId,
+          viewerId,
+          offerPayload,
+          undefined,
+          initialCandidates,
+          viewerPeerId,
+          studioAuth
+        );
 
         while (queuedViewerCandidates.length > 0) {
           const c = queuedViewerCandidates.shift();
-          if (c) sendCandidate(streamId, viewerId, 'viewer', c);
+          if (c) sendCandidate(streamId, viewerId, 'viewer', c, undefined, studioAuth);
         }
 
         const pendingHostCandidates: any[] = [];
@@ -468,7 +499,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
         pollInterval = setInterval(async () => {
           if (isCancelled || (pc.signalingState as string) === 'stable') return;
-          const answer = await pollViewerAnswer(streamId, viewerId);
+          const answer = await pollViewerAnswer(streamId, viewerId, undefined, studioAuth);
           if (answer) {
             await applyHostAnswer(answer);
           }
@@ -476,7 +507,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
         candInterval = setInterval(async () => {
           if (isCancelled || pc.connectionState === 'closed') return;
-          const hostCandidates = await getCandidates(streamId, viewerId, 'viewer');
+          const hostCandidates = await getCandidates(streamId, viewerId, 'viewer', undefined, studioAuth);
           for (const cand of hostCandidates) {
             await applyHostCandidate(cand);
           }
@@ -671,9 +702,23 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
           return;
         }
 
-        const res = await fetchRelayChunks(streamId, viewerId, relaySession, relayAfter, relayMode, relayAudioAfter);
+        const res = await fetchRelayChunks(
+          streamId,
+          viewerId,
+          relaySession,
+          relayAfter,
+          relayMode,
+          relayAudioAfter,
+          studioAuth
+        );
         if (isCancelled || !res) {
           relayLoopTimer = setTimeout(pollRelay, 600);
+          return;
+        }
+
+        if (res.locked) {
+          cleanupMse();
+          onAccessDenied?.(res.error || 'ACCESS_REQUIRED');
           return;
         }
 
@@ -800,7 +845,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
       if (!knownHostPeerId) {
         try {
-          const latest = await getStudioBroadcast(streamId, { force: true });
+          const latest = await getStudioBroadcast(streamId, { force: true, ...studioAuth });
           if (latest?.hostPeerId) knownHostPeerId = latest.hostPeerId;
           if (latest?.roomPeerId) knownRoomPeerId = latest.roomPeerId;
         } catch {}
@@ -819,7 +864,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
 
       discoveryInterval = setInterval(async () => {
         if (isCancelled || streamStartedRef.current) return;
-        const latest = await getStudioBroadcast(streamId, { force: true });
+        const latest = await getStudioBroadcast(streamId, { force: true, ...studioAuth });
         if (isCancelled || streamStartedRef.current) return;
         const peer = viewerPeerRef.current;
         if (peer && peer.open && latest?.hostPeerId && !dialedTargets.has(latest.hostPeerId)) {
@@ -871,9 +916,9 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         universalAudioCtxRef.current.close().catch(() => {});
         universalAudioCtxRef.current = null;
       }
-      disconnectViewer(streamId, viewerId);
+      disconnectViewer(streamId, viewerId, undefined, studioAuth);
     };
-  }, [streamId, retryNonce]);
+  }, [streamId, retryNonce, accessPass, viewerSessionId, idToken]);
 
   // Dial newly discovered hostPeerId immediately when Firestore / discovery updates
   useEffect(() => {

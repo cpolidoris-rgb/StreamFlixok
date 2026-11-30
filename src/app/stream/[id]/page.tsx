@@ -15,12 +15,20 @@ import {
   Pencil,
   Check,
   X,
+  Lock,
+  Ticket,
+  CreditCard,
+  Clock,
+  KeyRound,
+  Copy,
+  AlertCircle,
 } from 'lucide-react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import type { Stream, LiveStatus, GeoLocation } from '@/lib/data';
-import { useEffect, useState, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useState, useMemo, useRef } from 'react';
 import { useToast } from '@/hooks/use-toast';
+import { isMasterAdmin } from '@/lib/admin';
 import {
   Popover,
   PopoverContent,
@@ -84,27 +92,249 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   
   const searchParams = useSearchParams();
   const queryHostPeerId = searchParams.get('hp') || undefined;
+  const queryPassCode = (searchParams.get('pass') || '').trim().toUpperCase();
+  const queryOrderId = (searchParams.get('orderId') || '').trim();
+  const queryPaymentId = (
+    searchParams.get('payment_id') ||
+    searchParams.get('collection_id') ||
+    ''
+  ).trim();
+  const queryMpStatus = (
+    searchParams.get('mp_status') ||
+    searchParams.get('collection_status') ||
+    ''
+  ).trim();
+
+  const [viewerSessionId] = useState(
+    () => `vs_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`
+  );
+  const [activePassCode, setActivePassCode] = useState<string>(() => {
+    if (queryPassCode) return queryPassCode;
+    if (typeof window !== 'undefined') {
+      try {
+        return (localStorage.getItem(`sf_pass_${streamId}`) || '').trim().toUpperCase();
+      } catch {}
+    }
+    return '';
+  });
+  const [adminIdToken, setAdminIdToken] = useState<string>('');
+  const [accessState, setAccessState] = useState<{
+    checked: boolean;
+    protected: boolean;
+    locked: boolean;
+    lockReason: string | null;
+    via: string | null;
+    accessMode: 'public' | 'private_free' | 'paid';
+    isLiveNow: boolean;
+    mpConfigured: boolean;
+    event: any | null;
+  }>(() => ({
+    checked: !(streamId.startsWith('evt_') || streamId.startsWith('studio_priv_')),
+    protected: streamId.startsWith('evt_') || streamId.startsWith('studio_priv_'),
+    locked: streamId.startsWith('evt_') || streamId.startsWith('studio_priv_'),
+    lockReason: null,
+    via: null,
+    accessMode: 'public',
+    isLiveNow: false,
+    mpConfigured: false,
+    event: null,
+  }));
+
+  // Paywall / Checkout form states
+  const [passInput, setPassInput] = useState(queryPassCode);
+  const [passError, setPassError] = useState<string | null>(null);
+  const [isValidatingPass, setIsValidatingPass] = useState(false);
+  const [buyerName, setBuyerName] = useState('');
+  const [buyerEmail, setBuyerEmail] = useState('');
+  const [isCreatingCheckout, setIsCreatingCheckout] = useState(false);
+  const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [pendingOrderId, setPendingOrderId] = useState<string | null>(null);
+  const [pendingCheckoutUrl, setPendingCheckoutUrl] = useState<string | null>(null);
+  const [showRecoverForm, setShowRecoverForm] = useState(false);
+  const [recoverEmail, setRecoverEmail] = useState('');
+  const [isRecoveringPass, setIsRecoveringPass] = useState(false);
+  const [countdownLabel, setCountdownLabel] = useState<string>('');
+
   const { data: rawStream, isLoading: isStreamLoading } = useDoc<Stream>(streamRef);
   const [studioStream, setStudioStream] = useState<(Stream & { isSyntheticFallback?: boolean }) | null>(null);
 
   useEffect(() => {
+    if (user?.displayName && !buyerName) setBuyerName(user.displayName);
+    if (user?.email && !buyerEmail) setBuyerEmail(user.email);
+  }, [user]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (user && isMasterAdmin(user, null)) {
+      user
+        .getIdToken()
+        .then((tok) => {
+          if (!cancelled) setAdminIdToken(tok);
+        })
+        .catch(() => {});
+    } else {
+      setAdminIdToken('');
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
+
+  useEffect(() => {
+    if (queryPassCode) {
+      setActivePassCode(queryPassCode);
+      setPassInput(queryPassCode);
+      try {
+        localStorage.setItem(`sf_pass_${streamId}`, queryPassCode);
+      } catch {}
+    }
+  }, [queryPassCode, streamId]);
+
+  const checkEventAccess = useCallback(
+    async (overridePass?: string) => {
+      if (!streamId) return;
+      const codeToUse = (overridePass !== undefined ? overridePass : activePassCode).trim().toUpperCase();
+      try {
+        const qs = new URLSearchParams({
+          eventId: streamId,
+          viewerId: viewerSessionId,
+        });
+        if (codeToUse) qs.set('pass', codeToUse);
+        const headers: Record<string, string> = {};
+        if (adminIdToken) headers['Authorization'] = `Bearer ${adminIdToken}`;
+
+        const res = await fetch(`/api/events/access-status?${qs.toString()}`, {
+          cache: 'no-store',
+          headers,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setAccessState({
+            checked: true,
+            protected: Boolean(data.protected),
+            locked: Boolean(data.locked),
+            lockReason: data.lockReason || null,
+            via: data.via || null,
+            accessMode: data.accessMode || 'public',
+            isLiveNow: Boolean(data.isLiveNow),
+            mpConfigured: Boolean(data.mpConfigured),
+            event: data.event || null,
+          });
+        }
+      } catch {
+        setAccessState((prev) => ({ ...prev, checked: true }));
+      }
+    },
+    [streamId, activePassCode, viewerSessionId, adminIdToken]
+  );
+
+  useEffect(() => {
+    checkEventAccess();
+  }, [checkEventAccess]);
+
+  // Verify Mercado Pago payment automatically if user returned from Checkout Pro
+  useEffect(() => {
+    if (!queryOrderId || !streamId) return;
+    let cancelled = false;
+    const verifyReturn = async () => {
+      setIsVerifyingPayment(true);
+      try {
+        const qs = new URLSearchParams({ orderId: queryOrderId });
+        if (queryPaymentId) qs.set('paymentId', queryPaymentId);
+        const res = await fetch(`/api/payments/mercadopago/verify?${qs.toString()}`, {
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && data?.ok && data?.passCode) {
+          const code = String(data.passCode).toUpperCase();
+          setActivePassCode(code);
+          setPassInput(code);
+          try {
+            localStorage.setItem(`sf_pass_${streamId}`, code);
+          } catch {}
+          toast({
+            title: '¡Pago aprobado! Acceso desbloqueado',
+            description: `Tu código de entrada es ${code}. Guárdalo por si necesitas volver a entrar.`,
+          });
+          await checkEventAccess(code);
+        } else if (!cancelled && queryMpStatus === 'failure') {
+          setCheckoutError('El pago en Mercado Pago no se completó. Puedes intentar nuevamente.');
+        }
+      } catch {}
+      if (!cancelled) setIsVerifyingPayment(false);
+    };
+    verifyReturn();
+    return () => {
+      cancelled = true;
+    };
+  }, [queryOrderId, queryPaymentId, queryMpStatus, streamId]);
+
+  // Countdown timer for scheduled private/paid events
+  useEffect(() => {
+    const scheduledIso = accessState.event?.scheduledAt;
+    if (!scheduledIso) {
+      setCountdownLabel('');
+      return;
+    }
+    const updateCountdown = () => {
+      const target = new Date(scheduledIso).getTime();
+      const diff = target - Date.now();
+      if (!Number.isFinite(target) || diff <= 0) {
+        setCountdownLabel(accessState.isLiveNow ? 'TRANSMITIENDO EN VIVO' : 'HORARIO DE INICIO ALCANZADO');
+        return;
+      }
+      const d = Math.floor(diff / 86400000);
+      const h = Math.floor((diff % 86400000) / 3600000);
+      const m = Math.floor((diff % 3600000) / 60000);
+      const s = Math.floor((diff % 60000) / 1000);
+      setCountdownLabel(
+        d > 0
+          ? `Faltan ${d}d ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`
+          : `Faltan ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`
+      );
+    };
+    updateCountdown();
+    const t = setInterval(updateCountdown, 1000);
+    return () => clearInterval(t);
+  }, [accessState.event?.scheduledAt, accessState.isLiveNow]);
+
+  // Poll event status periodically while waiting on paywall/countdown
+  useEffect(() => {
+    if (!accessState.protected || !accessState.locked) return;
+    const inv = setInterval(() => {
+      checkEventAccess();
+    }, 8000);
+    return () => clearInterval(inv);
+  }, [accessState.protected, accessState.locked, checkEventAccess]);
+
+  useEffect(() => {
     if (!streamId) return;
+    if (accessState.protected && (!accessState.checked || accessState.locked)) {
+      return;
+    }
     let cancelled = false;
     const loadStudio = async (force = false) => {
-      const res = await getStudioBroadcast(streamId, { force });
+      const res = await getStudioBroadcast(streamId, {
+        force,
+        accessPass: activePassCode || undefined,
+        viewerSessionId,
+        idToken: adminIdToken || undefined,
+      });
       if (!cancelled && res) {
         setStudioStream(res);
       }
     };
     loadStudio(true);
-    const inv = streamId.startsWith('studio_')
-      ? setInterval(() => loadStudio(false), 6000)
-      : null;
+    const inv =
+      streamId.startsWith('studio_') || streamId.startsWith('evt_')
+        ? setInterval(() => loadStudio(false), 6000)
+        : null;
     return () => {
       cancelled = true;
       if (inv) clearInterval(inv);
     };
-  }, [streamId]);
+  }, [streamId, accessState.protected, accessState.checked, accessState.locked, activePassCode, viewerSessionId, adminIdToken]);
 
   const fallback = useMemo(() => {
     return DEFAULT_STREAMS.find(s => s.id === streamId) || ({ id: streamId } as Stream);
@@ -112,6 +342,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
   const stream = useMemo(() => {
     const activeStudio = studioStream && !studioStream.isSyntheticFallback ? studioStream : null;
+    const ev = accessState.event;
     let merged: Stream;
     if (activeStudio && rawStream) {
       merged = {
@@ -122,6 +353,26 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
       };
     } else if (activeStudio) {
       merged = activeStudio;
+    } else if (ev) {
+      merged = {
+        id: ev.id,
+        title: ev.title,
+        streamer: ev.streamer,
+        category: ev.category || 'Streaming',
+        description: ev.description || '',
+        thumbnailUrl: ev.thumbnailUrl || '/studio-streamflix-hero.jpg',
+        accessMode: ev.accessMode,
+        priceArs: ev.priceArs,
+        scheduledAt: ev.scheduledAt,
+        isPrivate: true,
+        platform: 'WebRTC',
+        isWebRTC: true,
+        broadcastType: 'studio_webrtc',
+        isLive: Boolean(ev.isLiveNow),
+        situation: ev.isLiveNow ? 'live' : 'offline',
+        viewerCount: ev.isLiveNow ? 1 : 0,
+        tags: [ev.accessMode === 'paid' ? 'Evento Pago' : 'Privado', ev.category || 'Streaming'],
+      };
     } else if (rawStream) {
       merged = rawStream;
     } else if (studioStream) {
@@ -129,11 +380,11 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     } else {
       merged = fallback;
     }
-    if (queryHostPeerId && !merged.hostPeerId) {
+    if (queryHostPeerId && !merged.hostPeerId && !accessState.locked) {
       merged = { ...merged, hostPeerId: queryHostPeerId };
     }
     return enrichStream(merged);
-  }, [studioStream, rawStream, fallback, queryHostPeerId]);
+  }, [studioStream, accessState.event, accessState.locked, rawStream, fallback, queryHostPeerId]);
 
   // Si al entrar a la página este canal estaba en el mini player, cerramos la minipantalla
   useEffect(() => {
@@ -144,9 +395,13 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
   // Referencia actualizada para cuando el usuario salga de la pantalla
   const streamRefForUnmount = useRef(stream);
+  const accessLockedRef = useRef(accessState.locked || accessState.protected);
   useEffect(() => {
     streamRefForUnmount.current = stream;
   }, [stream]);
+  useEffect(() => {
+    accessLockedRef.current = accessState.locked || accessState.protected;
+  }, [accessState.locked, accessState.protected]);
 
   const [discoveredLiveVideoId, setDiscoveredLiveVideoId] = useState<string | null>(null);
   const [apiLiveState, setApiLiveState] = useState<boolean | null>(null);
@@ -176,7 +431,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   useEffect(() => {
     return () => {
       const s = streamRefForUnmount.current;
-      if (s && s.id && typeof window !== 'undefined') {
+      if (s && s.id && !accessLockedRef.current && typeof window !== 'undefined') {
         const nextPath = window.location.pathname;
         if (!nextPath.startsWith(`/stream/${s.id}`)) {
           addMiniStream({
@@ -192,7 +447,10 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     stream.isWebRTC ||
       (stream.platform || '').toLowerCase() === 'webrtc' ||
       stream.broadcastType === 'studio_webrtc' ||
-      (streamId && (streamId.startsWith('studio_') || streamId.startsWith('live-')))
+      (streamId &&
+        (streamId.startsWith('studio_') ||
+          streamId.startsWith('live-') ||
+          streamId.startsWith('evt_')))
   );
   const isYoutubePlatform = !isWebRTCStream && (stream.platform || 'YouTube').toLowerCase() === 'youtube';
 
@@ -572,7 +830,187 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   
   useEffect(() => { if (typeof window !== 'undefined') setCurrentUrl(window.location.href); }, [streamId]);
 
-  if (isStreamLoading && !stream.title && !fallback.title && !streamId.startsWith('studio_')) {
+  const handleValidatePass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = passInput.trim().toUpperCase();
+    if (!code) {
+      setPassError('Ingresa tu código de acceso.');
+      return;
+    }
+    setPassError(null);
+    setIsValidatingPass(true);
+    try {
+      const res = await fetch('/api/events/validate-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventId: streamId, code, viewerId: viewerSessionId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setPassError(data?.error || 'Código inválido o en uso.');
+        return;
+      }
+      setActivePassCode(code);
+      try {
+        localStorage.setItem(`sf_pass_${streamId}`, code);
+      } catch {}
+      toast({ title: 'Acceso habilitado', description: `Entrada ${code} verificada.` });
+      await checkEventAccess(code);
+    } catch {
+      setPassError('No se pudo verificar el código.');
+    } finally {
+      setIsValidatingPass(false);
+    }
+  };
+
+  const verifyOrderById = async (orderIdToCheck: string, paymentIdToCheck?: string) => {
+    if (!orderIdToCheck) return;
+    setIsVerifyingPayment(true);
+    setCheckoutError(null);
+    try {
+      const qs = new URLSearchParams({ orderId: orderIdToCheck });
+      if (paymentIdToCheck) qs.set('paymentId', paymentIdToCheck);
+      const res = await fetch(`/api/payments/mercadopago/verify?${qs.toString()}`, {
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.ok && data?.passCode) {
+        const code = String(data.passCode).toUpperCase();
+        setActivePassCode(code);
+        setPassInput(code);
+        setPendingCheckoutUrl(null);
+        try {
+          localStorage.setItem(`sf_pass_${streamId}`, code);
+        } catch {}
+        toast({ title: '¡Pago confirmado!', description: `Tu entrada ${code} fue activada.` });
+        await checkEventAccess(code);
+      } else {
+        setCheckoutError(
+          data?.status === 'pending'
+            ? 'El pago todavía figura pendiente en Mercado Pago. Completa el checkout y vuelve a verificar en unos segundos.'
+            : 'Todavía no recibimos la aprobación de Mercado Pago para esta orden.'
+        );
+      }
+    } catch {
+      setCheckoutError('No se pudo consultar el estado del pago.');
+    } finally {
+      setIsVerifyingPayment(false);
+    }
+  };
+
+  const handleMercadoPagoCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCheckoutError(null);
+    setIsCreatingCheckout(true);
+    try {
+      const res = await fetch('/api/payments/mercadopago/create-preference', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          eventId: streamId,
+          buyerName: buyerName.trim(),
+          buyerEmail: buyerEmail.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.initPoint) {
+        setCheckoutError(
+          data?.message || data?.error || 'No se pudo iniciar el checkout con Mercado Pago.'
+        );
+        return;
+      }
+      if (data.orderId) setPendingOrderId(data.orderId);
+      setPendingCheckoutUrl(data.initPoint);
+
+      const inIframe = typeof window !== 'undefined' && window.top && window.top !== window;
+      if (inIframe) {
+        try {
+          window.top!.location.href = data.initPoint;
+        } catch {
+          // Si el iframe bloquea redirección externa, queda visible el enlace directo en nueva pestaña
+        }
+      } else {
+        window.location.assign(data.initPoint);
+      }
+    } catch {
+      setCheckoutError('Error de red al conectar con Mercado Pago.');
+    } finally {
+      setIsCreatingCheckout(false);
+    }
+  };
+
+  const handleRecoverPass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsRecoveringPass(true);
+    setPassError(null);
+    try {
+      const res = await fetch('/api/events/recover-pass', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventId: streamId, buyerEmail: recoverEmail.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.passCode) {
+        setPassError(data?.error || 'No se encontró una compra aprobada con ese email.');
+        return;
+      }
+      const code = String(data.passCode).toUpperCase();
+      setPassInput(code);
+      setActivePassCode(code);
+      try {
+        localStorage.setItem(`sf_pass_${streamId}`, code);
+      } catch {}
+      setShowRecoverForm(false);
+      toast({ title: 'Entrada recuperada', description: `Código: ${code}` });
+      await checkEventAccess(code);
+    } catch {
+      setPassError('Error al buscar tu entrada.');
+    } finally {
+      setIsRecoveringPass(false);
+    }
+  };
+
+  const isPlayerLocked = accessState.protected && (!accessState.checked || accessState.locked);
+  const formattedPriceArs = useMemo(() => {
+    const val = Number(accessState.event?.priceArs || stream.priceArs || 0);
+    if (!val) return '';
+    try {
+      return new Intl.NumberFormat('es-AR', {
+        style: 'currency',
+        currency: 'ARS',
+        maximumFractionDigits: 0,
+      }).format(val);
+    } catch {
+      return `$${val}`;
+    }
+  }, [accessState.event?.priceArs, stream.priceArs]);
+
+  const formattedEventDate = useMemo(() => {
+    const raw = accessState.event?.scheduledAt || stream.scheduledAt;
+    if (!raw) return '';
+    try {
+      return new Intl.DateTimeFormat('es-AR', {
+        timeZone: 'America/Argentina/Buenos_Aires',
+        weekday: 'short',
+        day: '2-digit',
+        month: 'long',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(raw));
+    } catch {
+      return raw;
+    }
+  }, [accessState.event?.scheduledAt, stream.scheduledAt]);
+
+  if (
+    isStreamLoading &&
+    !accessState.event &&
+    !stream.title &&
+    !fallback.title &&
+    !streamId.startsWith('studio_') &&
+    !streamId.startsWith('evt_')
+  ) {
     return <div className="fixed inset-0 flex items-center justify-center bg-black z-50"><Loader2 className="h-12 w-12 animate-spin text-primary" /></div>;
   }
 
@@ -618,19 +1056,251 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
 
           <div className="flex flex-col lg:flex-row items-start gap-8">
               <div className="w-full lg:flex-1 min-w-0 flex flex-col gap-6">
-                  <div className="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5">
-                      <StreamPlayer 
-                        stream={stream} 
-                        isLive={isCurrentlyLive} 
-                        liveVideoId={playerVideoId} 
-                        apiStatus={playerApiStatus}
-                        preferChannelLiveEmbed={isApiUnavailable}
-                        embedBlocked={embedBlocked}
-                        latestVideoId={latestVideoId}
-                        latestTitle={latestTitle}
-                        muted={false}
-                        onRetry={() => checkLiveStream({ force: true })}
-                      />
+                  {accessState.protected && !accessState.locked && activePassCode && (
+                    <div className="px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 text-emerald-300 font-semibold">
+                        <Ticket className="w-4 h-4 shrink-0" />
+                        <span>Acceso habilitado (1 pantalla simultánea) · Tu código:</span>
+                        <code className="px-2 py-0.5 rounded bg-black/50 text-white font-mono">{activePassCode}</code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(activePassCode);
+                          toast({ title: 'Código copiado', description: activePassCode });
+                        }}
+                        className="inline-flex items-center gap-1 text-emerald-200 hover:text-white font-semibold"
+                      >
+                        <Copy className="w-3.5 h-3.5" /> Copiar código
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="relative w-full aspect-video bg-zinc-950 rounded-2xl overflow-hidden border border-white/10 shadow-2xl ring-1 ring-white/5">
+                      {isPlayerLocked ? (
+                        <div className="relative w-full h-full flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
+                          {stream.thumbnailUrl && (
+                            <div
+                              className="absolute inset-0 bg-cover bg-center opacity-25 blur-sm scale-105"
+                              style={{ backgroundImage: `url(${stream.thumbnailUrl})` }}
+                            />
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black via-black/85 to-black/75" />
+
+                          <div className="relative z-10 w-full max-w-2xl bg-zinc-950/90 border border-white/15 rounded-2xl p-5 sm:p-7 shadow-2xl space-y-5">
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-10 h-10 rounded-xl bg-[#e50914]/15 border border-[#e50914]/35 flex items-center justify-center text-[#e50914] shrink-0">
+                                  <Lock className="w-5 h-5" />
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400 block">
+                                    {accessState.accessMode === 'paid'
+                                      ? `Evento Pago Exclusivo · ${formattedPriceArs} ARS`
+                                      : 'Transmisión Privada por Invitación'}
+                                  </span>
+                                  <h2 className="text-base sm:text-lg font-bold text-white leading-tight">
+                                    {accessState.event?.title || stream.title}
+                                  </h2>
+                                </div>
+                              </div>
+
+                              {formattedEventDate && (
+                                <div className="text-right">
+                                  <div className="text-[11px] text-zinc-400 flex items-center gap-1 justify-end">
+                                    <CalendarDays className="w-3.5 h-3.5 text-zinc-400" />
+                                    <span>{formattedEventDate} hs</span>
+                                  </div>
+                                  {countdownLabel && (
+                                    <div className="text-[11px] font-semibold text-amber-300 flex items-center gap-1 justify-end mt-0.5">
+                                      <Clock className="w-3 h-3" />
+                                      <span>{countdownLabel}</span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            {isVerifyingPayment && (
+                              <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 text-xs text-sky-200 flex items-center gap-2">
+                                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                Verificando tu pago con Mercado Pago...
+                              </div>
+                            )}
+
+                            {accessState.lockReason === 'PASS_IN_USE' && (
+                              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2">
+                                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                                <span>
+                                  Este código ya está reproduciendo el evento en otra pantalla. Cierra la otra sesión o espera 20 segundos para volver a conectarte aquí.
+                                </span>
+                              </div>
+                            )}
+
+                            {accessState.accessMode === 'paid' && (
+                              <form onSubmit={handleMercadoPagoCheckout} className="space-y-3 bg-white/[0.03] border border-white/10 rounded-xl p-4">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                                    <CreditCard className="w-4 h-4 text-sky-400" /> Comprar entrada con Mercado Pago
+                                  </span>
+                                  <span className="text-sm font-black text-sky-300 tabular-nums">
+                                    {formattedPriceArs} ARS
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                  <input
+                                    required
+                                    type="text"
+                                    placeholder="Tu nombre y apellido"
+                                    value={buyerName}
+                                    onChange={(e) => setBuyerName(e.target.value)}
+                                    className="h-10 rounded-lg bg-zinc-900 border border-white/15 px-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                                  />
+                                  <input
+                                    required
+                                    type="email"
+                                    placeholder="Tu email (para recuperar entrada)"
+                                    value={buyerEmail}
+                                    onChange={(e) => setBuyerEmail(e.target.value)}
+                                    className="h-10 rounded-lg bg-zinc-900 border border-white/15 px-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                                  />
+                                </div>
+                                {checkoutError && (
+                                  <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+                                    {checkoutError}
+                                  </p>
+                                )}
+                                {!accessState.mpConfigured && !checkoutError && (
+                                  <p className="text-[11px] text-zinc-400">
+                                    Nota: El administrador debe configurar el token de Mercado Pago (<code>MERCADOPAGO_ACCESS_TOKEN</code>) para habilitar cobros online. Si ya tienes un código de invitación, ingrésalo abajo.
+                                  </p>
+                                )}
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <button
+                                    type="submit"
+                                    disabled={isCreatingCheckout}
+                                    className="h-10 px-5 rounded-lg bg-[#009ee3] hover:bg-[#0089c7] disabled:opacity-60 text-white font-bold text-xs flex items-center gap-2 transition-colors cursor-pointer"
+                                  >
+                                    {isCreatingCheckout ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : (
+                                      <CreditCard className="w-4 h-4" />
+                                    )}
+                                    <span>Pagar {formattedPriceArs} con Mercado Pago</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowRecoverForm((v) => !v)}
+                                    className="text-[11px] text-sky-300 hover:text-white underline"
+                                  >
+                                    ¿Ya pagaste? Recuperar código por email
+                                  </button>
+                                </div>
+
+                                {pendingCheckoutUrl && (
+                                  <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2.5">
+                                    <p className="text-[11px] text-sky-200">
+                                      Orden generada. Si no se abrió automáticamente, abre Mercado Pago en otra pestaña y luego pulsa verificar:
+                                    </p>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <a
+                                        href={pendingCheckoutUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#009ee3] hover:bg-[#0089c7] text-white text-xs font-bold"
+                                      >
+                                        <CreditCard className="w-3.5 h-3.5" /> Abrir Checkout Mercado Pago
+                                      </a>
+                                      {pendingOrderId && (
+                                        <button
+                                          type="button"
+                                          disabled={isVerifyingPayment}
+                                          onClick={() => verifyOrderById(pendingOrderId)}
+                                          className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                                        >
+                                          {isVerifyingPayment ? 'Verificando...' : 'Ya pagué — Verificar entrada'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </form>
+                            )}
+
+                            {showRecoverForm && (
+                              <form onSubmit={handleRecoverPass} className="flex flex-col sm:flex-row gap-2 bg-zinc-900/80 border border-white/10 rounded-xl p-3">
+                                <input
+                                  required
+                                  type="email"
+                                  value={recoverEmail}
+                                  onChange={(e) => setRecoverEmail(e.target.value)}
+                                  placeholder="Email con el que pagaste en Mercado Pago"
+                                  className="flex-1 h-9 rounded-lg bg-black/50 border border-white/15 px-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none"
+                                />
+                                <Button
+                                  type="submit"
+                                  size="sm"
+                                  disabled={isRecoveringPass}
+                                  className="h-9 px-4 text-xs bg-sky-600 hover:bg-sky-500 text-white"
+                                >
+                                  {isRecoveringPass ? 'Buscando...' : 'Recuperar entrada'}
+                                </Button>
+                              </form>
+                            )}
+
+                            {/* Unlock con código de pase / invitación */}
+                            <form onSubmit={handleValidatePass} className="space-y-2 pt-1">
+                              <label className="text-[11px] font-semibold text-zinc-300 flex items-center gap-1.5">
+                                <KeyRound className="w-3.5 h-3.5 text-[#e50914]" />
+                                ¿Tienes código de invitación o entrada?
+                              </label>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="text"
+                                  value={passInput}
+                                  onChange={(e) => setPassInput(e.target.value.toUpperCase())}
+                                  placeholder="Ej: SF-XXXX-XXXX"
+                                  className="flex-1 h-10 rounded-lg bg-white/5 border border-white/15 px-3 text-xs font-mono text-white placeholder:text-zinc-500 uppercase focus:outline-none focus:border-[#e50914]"
+                                />
+                                <Button
+                                  type="submit"
+                                  disabled={isValidatingPass}
+                                  className="h-10 px-5 text-xs font-bold bg-[#e50914] hover:bg-[#c80812] text-white shrink-0"
+                                >
+                                  {isValidatingPass ? 'Validando...' : 'Desbloquear y Ver'}
+                                </Button>
+                              </div>
+                              {passError && (
+                                <p className="text-xs text-red-400">{passError}</p>
+                              )}
+                            </form>
+                          </div>
+                        </div>
+                      ) : (
+                        <StreamPlayer 
+                          stream={stream} 
+                          isLive={isCurrentlyLive} 
+                          liveVideoId={playerVideoId} 
+                          apiStatus={playerApiStatus}
+                          preferChannelLiveEmbed={isApiUnavailable}
+                          embedBlocked={embedBlocked}
+                          latestVideoId={latestVideoId}
+                          latestTitle={latestTitle}
+                          muted={false}
+                          onRetry={() => checkLiveStream({ force: true })}
+                          accessPass={activePassCode || undefined}
+                          viewerSessionId={viewerSessionId}
+                          idToken={adminIdToken || undefined}
+                          onAccessDenied={(reason) => {
+                            setAccessState((prev) => ({
+                              ...prev,
+                              locked: true,
+                              lockReason: reason,
+                            }));
+                          }}
+                        />
+                      )}
                   </div>
                   <div className="space-y-2 min-w-0">
                       <h1 className="text-2xl md:text-4xl font-black font-headline text-white uppercase tracking-tighter italic line-clamp-2 break-words">
