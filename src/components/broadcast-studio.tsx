@@ -43,7 +43,35 @@ import {
   getCandidates,
   pushRelayChunk,
   pushRelayFrame,
+  pushRelayAudio,
 } from '@/lib/studio-service';
+
+function encodeWavMono16(samples: Int16Array, sampleRate: number): ArrayBuffer {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(offset, samples[i], true);
+    offset += 2;
+  }
+  return buffer;
+}
 
 export default function BroadcastStudio() {
   const { user } = useUser();
@@ -56,6 +84,7 @@ export default function BroadcastStudio() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const peerConnectionsRef = useRef<Map<string, { pc: RTCPeerConnection; unsubCandidates?: () => void; candInterval?: any; addCandidateDirect?: (c: any) => void }>>(new Map());
@@ -350,6 +379,11 @@ export default function BroadcastStudio() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
+      if (audioProcessorRef.current) {
+        try { audioProcessorRef.current.disconnect(); } catch {}
+        audioProcessorRef.current.onaudioprocess = null;
+        audioProcessorRef.current = null;
+      }
       if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
         audioContextRef.current.close().catch(() => {});
       }
@@ -408,18 +442,58 @@ export default function BroadcastStudio() {
       setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
       setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
 
-      // Setup audio analyzer for VU meter
+      // Setup audio analyzer for VU meter + on-demand universal WAV relay audio
       try {
         const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioContextClass && mediaStream.getAudioTracks().length > 0) {
           const audioCtx = new AudioContextClass();
           audioContextRef.current = audioCtx;
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
           const analyser = audioCtx.createAnalyser();
           analyser.fftSize = 64;
           analyserRef.current = analyser;
 
           const source = audioCtx.createMediaStreamSource(mediaStream);
           source.connect(analyser);
+
+          // Lightweight WAV relay capture (only encodes/sends when a universal-mode viewer needs audio)
+          try {
+            const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+            const silentGain = audioCtx.createGain();
+            silentGain.gain.value = 0;
+            const stride = Math.max(1, Math.round(audioCtx.sampleRate / 16000));
+            const outRate = Math.round(audioCtx.sampleRate / stride);
+            const targetSamples = Math.round(outRate * 0.42);
+            let sampleQueue: number[] = [];
+
+            processor.onaudioprocess = (ev) => {
+              const targetId = relayBroadcastIdRef.current;
+              if (!targetId || Date.now() > relayNeedsUniversalRef.current) {
+                sampleQueue = [];
+                return;
+              }
+              const track = streamRef.current?.getAudioTracks()[0];
+              if (!track || !track.enabled) return;
+
+              const input = ev.inputBuffer.getChannelData(0);
+              for (let i = 0; i < input.length; i += stride) {
+                const s = Math.max(-1, Math.min(1, input[i]));
+                sampleQueue.push(s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff));
+              }
+              if (sampleQueue.length >= targetSamples) {
+                const pcm = new Int16Array(sampleQueue.splice(0, targetSamples));
+                const wavBuf = encodeWavMono16(pcm, outRate);
+                pushRelayAudio(targetId, new Blob([wavBuf], { type: 'audio/wav' }));
+              }
+            };
+
+            source.connect(processor);
+            processor.connect(silentGain);
+            silentGain.connect(audioCtx.destination);
+            audioProcessorRef.current = processor;
+          } catch {}
 
           const dataArray = new Uint8Array(analyser.frequencyBinCount);
           const updateAudioLevel = () => {
@@ -518,6 +592,11 @@ export default function BroadcastStudio() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
+      if (audioProcessorRef.current) {
+        try { audioProcessorRef.current.disconnect(); } catch {}
+        audioProcessorRef.current.onaudioprocess = null;
+        audioProcessorRef.current = null;
+      }
       if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
         audioContextRef.current.close().catch(() => {});
       }
@@ -565,6 +644,10 @@ export default function BroadcastStudio() {
   // Start Live Broadcast
   const handleStartBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      audioContextRef.current.resume().catch(() => {});
+    }
 
     // Ensure camera/mic is initialized BEFORE going live so remote viewers immediately get tracks
     if (!streamRef.current || streamRef.current.getTracks().length === 0) {

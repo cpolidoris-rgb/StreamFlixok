@@ -7,6 +7,7 @@ import { useMemo, useState, useEffect, Suspense } from 'react';
 import { useFirestore, useMemoFirebase } from '@/firebase/provider';
 import { useCollection } from '@/firebase/firestore/use-collection';
 import type { Stream, UserProfile } from '@/lib/data';
+import { isMasterAdmin } from '@/lib/admin';
 import { collection, doc } from 'firebase/firestore';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useUser } from '@/firebase/auth/use-user';
@@ -123,18 +124,12 @@ export function HomeContent() {
       addUnique(s);
     }
 
-    const isMaster =
-      user?.uid === 'G4rbqD6D90PJPcjoAWnW2df77q13' ||
-      user?.uid === 'L3Y6K9bZ9FhoonRg7ngIZ2UNiR03' ||
-      user?.uid === 'Rw19F9vriieRerNDgHkMKX2MDwA3' ||
-      userProfile?.isAdmin === true ||
-      user?.email === 'cpolidoris2@gmail.com' ||
-      user?.email === 'cpolidoris@gmail.com';
+    const isMaster = isMasterAdmin(user, userProfile);
 
     if (isMaster) return combined.filter(Boolean).map(enrichStream);
 
     return combined.filter((s) => s && s.status !== 'rejected').map(enrichStream);
-  }, [allRawStreams, serverStudioBroadcasts, user?.uid, userProfile?.isAdmin, user?.email]);
+  }, [allRawStreams, serverStudioBroadcasts, user, userProfile]);
 
   const dynamicCategories = useMemo(() => {
     const streamCats = Array.from(new Set(streams.map((s) => s.category).filter(Boolean) as string[]));

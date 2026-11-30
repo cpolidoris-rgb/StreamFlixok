@@ -415,6 +415,12 @@ interface RelayChunk {
   isKeyframeReset?: boolean;
 }
 
+interface RelayAudioChunk {
+  seq: number;
+  data: Buffer;
+  ts: number;
+}
+
 interface RelayStreamState {
   sessionId: string;
   mimeType: string;
@@ -426,6 +432,8 @@ interface RelayStreamState {
   universalRequestedUntil: number;
   latestFrame: { seq: number; data: Buffer; ts: number } | null;
   frameSeq: number;
+  audioChunks: RelayAudioChunk[];
+  audioSeq: number;
 }
 
 const studioBroadcasts = new Map<string, ServerStudioBroadcast>();
@@ -819,6 +827,8 @@ async function startServer() {
           universalRequestedUntil: state?.universalRequestedUntil || 0,
           latestFrame: state?.latestFrame || null,
           frameSeq: state?.frameSeq || 0,
+          audioChunks: state?.audioChunks || [],
+          audioSeq: state?.audioSeq || 0,
         };
         studioRelayStreams.set(broadcastId, state);
       }
@@ -926,11 +936,52 @@ async function startServer() {
           universalRequestedUntil: now + 15000,
           latestFrame: null,
           frameSeq: 0,
+          audioChunks: [],
+          audioSeq: 0,
         };
         studioRelayStreams.set(broadcastId, state);
       }
       state.frameSeq += 1;
       state.latestFrame = { seq: state.frameSeq, data: Buffer.from(buf), ts: now };
+      state.updatedAt = now;
+      res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/studio/relay/audio',
+    express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '512kb' }),
+    (req, res) => {
+      const broadcastId = String(req.headers['x-broadcast-id'] || '').trim();
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!broadcastId || buf.length === 0) {
+        res.status(400).json({ ok: false });
+        return;
+      }
+      const now = Date.now();
+      let state = studioRelayStreams.get(broadcastId);
+      if (!state) {
+        state = {
+          sessionId: 'audio_' + now,
+          mimeType: 'image/jpeg',
+          initHeader: null,
+          chunks: [],
+          latestSeq: -1,
+          updatedAt: now,
+          relayViewers: new Map(),
+          universalRequestedUntil: now + 15000,
+          latestFrame: null,
+          frameSeq: 0,
+          audioChunks: [],
+          audioSeq: 0,
+        };
+        studioRelayStreams.set(broadcastId, state);
+      }
+      state.audioSeq += 1;
+      state.audioChunks.push({ seq: state.audioSeq, data: Buffer.from(buf), ts: now });
+      if (state.audioChunks.length > 16) {
+        state.audioChunks.splice(0, state.audioChunks.length - 12);
+      }
       state.updatedAt = now;
       res.json({ ok: true });
     }
@@ -942,6 +993,7 @@ async function startServer() {
     const viewerId = String(req.query.viewerId || '').trim();
     const clientSession = String(req.query.session || '');
     const after = Number(req.query.after ?? -1);
+    const audioAfter = Number(req.query.audioAfter ?? -1);
     const mode = String(req.query.mode || 'mse');
 
     const state = studioRelayStreams.get(broadcastId);
@@ -958,11 +1010,18 @@ async function startServer() {
     if (mode === 'universal') {
       state.universalRequestedUntil = now + 15000;
       const f = state.latestFrame;
+      const recentAudio = state.audioChunks.filter((a) => now - a.ts < 8000);
+      const selectedAudio =
+        audioAfter < 0
+          ? recentAudio.slice(-2)
+          : recentAudio.filter((a) => a.seq > audioAfter);
       res.json({
         active: true,
         sessionId: state.sessionId,
         frameSeq: f?.seq || 0,
         frameB64: f && now - f.ts < 8000 ? f.data.toString('base64') : null,
+        audioSeq: state.audioSeq,
+        audioChunks: selectedAudio.map((a) => ({ seq: a.seq, b64: a.data.toString('base64') })),
       });
       return;
     }

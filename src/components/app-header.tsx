@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { LogOut, Video, Search, X, Calendar } from 'lucide-react';
+import { LogOut, Video, Search, X, Calendar, ShieldCheck } from 'lucide-react';
 import { useUser } from '@/firebase/auth/use-user';
 import { useAuth, useFirestore, useMemoFirebase } from '@/firebase/provider';
 import { signOut } from 'firebase/auth';
@@ -19,6 +19,7 @@ import { useDoc } from '@/firebase/firestore/use-doc';
 import { doc } from 'firebase/firestore';
 import StreamFlixLogo from './streamflix-logo';
 import type { UserProfile } from '@/lib/data';
+import { isMasterAdmin } from '@/lib/admin';
 import { cn } from '@/lib/utils';
 import { useState, useEffect, useRef } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
@@ -58,6 +59,7 @@ export default function AppHeader({
     return doc(firestore, 'users', user.uid);
   }, [firestore, user?.uid]);
   const { data: userProfile } = useDoc<UserProfile>(userProfileRef);
+  const isAdmin = isMasterAdmin(user, userProfile);
 
   const navItems = [
     { label: 'Inicio', href: '/', active: pathname === '/' && !activeCategory },
@@ -157,6 +159,26 @@ export default function AppHeader({
             <span className="hidden sm:inline">Transmitir</span>
           </Link>
 
+          {isAdmin && (
+            <Link
+              href="/admin"
+              className={cn(
+                'inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors',
+                pathname === '/admin'
+                  ? 'bg-[#e50914] border-[#e50914] text-white'
+                  : 'bg-[#e50914]/15 hover:bg-[#e50914]/25 border-[#e50914]/40 text-white'
+              )}
+            >
+              <ShieldCheck
+                className={cn(
+                  'w-3.5 h-3.5 shrink-0',
+                  pathname === '/admin' ? 'text-white' : 'text-[#e50914]'
+                )}
+              />
+              <span>Admin</span>
+            </Link>
+          )}
+
           {user ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -188,6 +210,13 @@ export default function AppHeader({
                 <DropdownMenuItem asChild className="px-3 py-2 cursor-pointer focus:bg-white/10 rounded-md text-xs">
                   <Link href="/broadcast">Estudio de Transmisión</Link>
                 </DropdownMenuItem>
+                {isAdmin && (
+                  <DropdownMenuItem asChild className="px-3 py-2 cursor-pointer focus:bg-white/10 rounded-md text-xs font-semibold text-[#e50914]">
+                    <Link href="/admin" className="flex items-center gap-2">
+                      <ShieldCheck className="h-3.5 w-3.5" /> Panel Admin
+                    </Link>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuSeparator className="bg-white/10" />
                 <DropdownMenuItem
                   onClick={() => signOut(auth)}

@@ -48,6 +48,8 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
   const streamStartedRef = useRef(false);
   const isAudioMutedRef = useRef<boolean>(muted);
   const dialLatestHostRef = useRef<((targetHostId?: string) => void) | null>(null);
+  const universalAudioCtxRef = useRef<AudioContext | null>(null);
+  const universalAudioNextTimeRef = useRef<number>(0);
 
   const [connectionState, setConnectionState] = useState<
     'connecting' | 'connected' | 'waiting_host' | 'failed' | 'ended'
@@ -62,6 +64,21 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
   useEffect(() => {
     isAudioMutedRef.current = isAudioMuted;
   }, [isAudioMuted]);
+
+  const ensureUniversalAudioContext = async (allowResume = false): Promise<AudioContext | null> => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!universalAudioCtxRef.current || universalAudioCtxRef.current.state === 'closed') {
+      universalAudioCtxRef.current = new AudioCtx();
+      universalAudioNextTimeRef.current = 0;
+    }
+    const ctx = universalAudioCtxRef.current;
+    if (allowResume && ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch {}
+    }
+    return ctx;
+  };
 
   const markStreamConnected = (source: 'peerjs' | 'direct' | 'relay-mse' | 'relay-universal') => {
     if (activeEngineRef.current === 'none' || activeEngineRef.current === source) {
@@ -319,6 +336,9 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
           if (!directRemoteStream.getTracks().some((t) => t.id === event.track.id)) {
             directRemoteStream.addTrack(event.track);
           }
+          if (directAttached && videoRef.current) {
+            videoRef.current.play().catch(() => {});
+          }
           tryAttachDirect();
         };
 
@@ -472,6 +492,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
     let mseObjectUrl: string | null = null;
     let relaySession = '';
     let relayAfter = -1;
+    let relayAudioAfter = -1;
     let relayMode: 'mse' | 'universal' = 'mse';
     const appendQueue: Uint8Array[] = [];
     let isAppending = false;
@@ -556,12 +577,9 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       mseObjectUrl = URL.createObjectURL(ms);
       videoEl.srcObject = null;
       videoEl.src = mseObjectUrl;
-      if (!streamStartedRef.current) {
-        videoEl.muted = true;
-        setIsAudioMuted(true);
-      } else {
-        videoEl.muted = isAudioMutedRef.current;
-      }
+      const desiredMuted = streamStartedRef.current ? isAudioMutedRef.current : muted;
+      videoEl.muted = desiredMuted;
+      setIsAudioMuted(desiredMuted);
       videoEl.onerror = () => {
         if (mediaSource === ms) {
           recoverOrFallbackMse();
@@ -593,7 +611,11 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
                 try { v.currentTime = start; } catch {}
               }
               if (v.paused) {
-                v.play().catch(() => {});
+                v.play().catch(() => {
+                  v.muted = true;
+                  setIsAudioMuted(true);
+                  v.play().catch(() => {});
+                });
               }
               if (v.currentTime - start > 18 && !sb.updating) {
                 try {
@@ -649,7 +671,7 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
           return;
         }
 
-        const res = await fetchRelayChunks(streamId, viewerId, relaySession, relayAfter, relayMode);
+        const res = await fetchRelayChunks(streamId, viewerId, relaySession, relayAfter, relayMode, relayAudioAfter);
         if (isCancelled || !res) {
           relayLoopTimer = setTimeout(pollRelay, 600);
           return;
@@ -676,6 +698,36 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
             prevFrameUrl = nextUrl;
             setUniversalFrameUrl(nextUrl);
             markStreamConnected('relay-universal');
+          }
+          if (Array.isArray(res.audioChunks) && res.audioChunks.length > 0) {
+            for (const ac of res.audioChunks) {
+              if (ac.seq > relayAudioAfter) relayAudioAfter = ac.seq;
+            }
+            if (!isAudioMutedRef.current) {
+              const ctx = await ensureUniversalAudioContext(false);
+              if (ctx && ctx.state === 'suspended') {
+                setIsAudioMuted(true);
+              } else if (ctx && ctx.state === 'running') {
+                for (const ac of res.audioChunks) {
+                  try {
+                    const wavBytes = base64ToUint8Array(ac.b64);
+                    const ab = new ArrayBuffer(wavBytes.byteLength);
+                    new Uint8Array(ab).set(wavBytes);
+                    const audioBuf = await ctx.decodeAudioData(ab);
+                    if (isCancelled || isAudioMutedRef.current) break;
+                    const srcNode = ctx.createBufferSource();
+                    srcNode.buffer = audioBuf;
+                    srcNode.connect(ctx.destination);
+                    const nowTime = ctx.currentTime;
+                    if (universalAudioNextTimeRef.current < nowTime || universalAudioNextTimeRef.current > nowTime + 2.5) {
+                      universalAudioNextTimeRef.current = nowTime + 0.04;
+                    }
+                    srcNode.start(universalAudioNextTimeRef.current);
+                    universalAudioNextTimeRef.current += audioBuf.duration;
+                  } catch {}
+                }
+              }
+            }
           }
           relayLoopTimer = setTimeout(pollRelay, 220);
           return;
@@ -815,6 +867,10 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
         try { pcRef.current.close(); } catch {}
         pcRef.current = null;
       }
+      if (universalAudioCtxRef.current && universalAudioCtxRef.current.state !== 'closed') {
+        universalAudioCtxRef.current.close().catch(() => {});
+        universalAudioCtxRef.current = null;
+      }
       disconnectViewer(streamId, viewerId);
     };
   }, [streamId, retryNonce]);
@@ -836,7 +892,15 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
   }, [connectionState, streamStarted]);
 
   // Handle Unmute
-  const toggleMute = () => {
+  const toggleMute = async () => {
+    if (activeEngineRef.current === 'relay-universal') {
+      const nextMuted = !isAudioMuted;
+      if (!nextMuted) {
+        await ensureUniversalAudioContext(true);
+      }
+      setIsAudioMuted(nextMuted);
+      return;
+    }
     if (!videoRef.current) return;
     const nextMuted = !videoRef.current.muted;
     videoRef.current.muted = nextMuted;
@@ -955,12 +1019,17 @@ export default function WebRTCPlayer({ stream, streamId, muted = true }: WebRTCP
       )}
 
       {/* BANNER / BOTÓN PARA ACTIVAR AUDIO EN VIVO */}
-      {isAudioMuted && streamStarted && activeEngineRef.current !== 'relay-universal' && (
+      {isAudioMuted && streamStarted && (
         <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-40 pointer-events-auto">
           <button
             type="button"
-            onClick={(e) => {
+            onClick={async (e) => {
               e.stopPropagation();
+              if (activeEngineRef.current === 'relay-universal') {
+                await ensureUniversalAudioContext(true);
+                setIsAudioMuted(false);
+                return;
+              }
               if (videoRef.current) {
                 videoRef.current.muted = false;
                 videoRef.current.play().catch(() => {});

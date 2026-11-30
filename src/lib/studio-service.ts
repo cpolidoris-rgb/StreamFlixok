@@ -490,6 +490,19 @@ export async function pushRelayFrame(broadcastId: string, frameBlob: Blob): Prom
   } catch {}
 }
 
+export async function pushRelayAudio(broadcastId: string, wavBlob: Blob): Promise<void> {
+  try {
+    await fetch('/api/studio/relay/audio', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-Broadcast-Id': broadcastId,
+      },
+      body: wavBlob,
+    });
+  } catch {}
+}
+
 export interface RelayChunksResponse {
   active: boolean;
   reset?: boolean;
@@ -500,6 +513,8 @@ export interface RelayChunksResponse {
   chunks?: Array<{ seq: number; b64: string }>;
   frameSeq?: number;
   frameB64?: string | null;
+  audioSeq?: number;
+  audioChunks?: Array<{ seq: number; b64: string }>;
 }
 
 export async function fetchRelayChunks(
@@ -507,11 +522,12 @@ export async function fetchRelayChunks(
   viewerId: string,
   session: string,
   after: number,
-  mode: 'mse' | 'universal' = 'mse'
+  mode: 'mse' | 'universal' = 'mse',
+  audioAfter = -1
 ): Promise<RelayChunksResponse | null> {
   try {
     const res = await fetch(
-      `/api/studio/relay/chunks?id=${encodeURIComponent(broadcastId)}&viewerId=${encodeURIComponent(viewerId)}&session=${encodeURIComponent(session)}&after=${after}&mode=${mode}`,
+      `/api/studio/relay/chunks?id=${encodeURIComponent(broadcastId)}&viewerId=${encodeURIComponent(viewerId)}&session=${encodeURIComponent(session)}&after=${after}&audioAfter=${audioAfter}&mode=${mode}`,
       { cache: 'no-store' }
     );
     if (!res.ok) return null;
