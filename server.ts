@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -616,9 +617,187 @@ async function resolveChannelLive(
   return offlineResult;
 }
 
+interface AnalyticsSession {
+  sessionId: string;
+  visitorId: string;
+  userId?: string;
+  streamId: string;
+  streamerName: string;
+  title: string;
+  category: string;
+  platform: string;
+  programName?: string;
+  city: string;
+  region: string;
+  country: string;
+  locationSource: string;
+  deviceType: 'Mobile' | 'Tablet' | 'Desktop';
+  startedAt: number;
+  lastSeenAt: number;
+  dateKey: string;
+  hourOfDay: number;
+  watchSeconds: number;
+}
+
+const ANALYTICS_FILE = path.resolve(__dirname, '.streamflix-analytics.json');
+const analyticsSessions = new Map<string, AnalyticsSession>();
+const ipGeoCache = new Map<string, { city: string; region: string; country: string; expiresAt: number }>();
+let analyticsSaveTimer: NodeJS.Timeout | null = null;
+
+function formatArgDateKey(ts: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toISOString().slice(0, 10);
+  }
+}
+
+function formatArgHour(ts: number): number {
+  try {
+    const h = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      hour: '2-digit',
+      hour12: false,
+    }).format(new Date(ts));
+    const parsed = Number(h);
+    return Number.isFinite(parsed) ? parsed % 24 : new Date(ts).getHours();
+  } catch {
+    return new Date(ts).getHours();
+  }
+}
+
+function loadAnalyticsFromDisk() {
+  try {
+    if (!fs.existsSync(ANALYTICS_FILE)) return;
+    const raw = fs.readFileSync(ANALYTICS_FILE, 'utf8');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.sessions)) {
+      for (const s of parsed.sessions) {
+        if (s && typeof s.sessionId === 'string') {
+          analyticsSessions.set(s.sessionId, s);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('No se pudo leer historial de analytics:', err);
+  }
+}
+
+function scheduleAnalyticsSave() {
+  if (analyticsSaveTimer) return;
+  analyticsSaveTimer = setTimeout(() => {
+    analyticsSaveTimer = null;
+    try {
+      const all = Array.from(analyticsSessions.values())
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+        .slice(0, 15000);
+      fs.writeFileSync(ANALYTICS_FILE, JSON.stringify({ sessions: all }), 'utf8');
+    } catch (err) {
+      console.warn('No se pudo guardar historial de analytics:', err);
+    }
+  }, 1500);
+}
+
+loadAnalyticsFromDisk();
+
+function isPrivateIp(ip: string): boolean {
+  if (!ip) return true;
+  return (
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip.startsWith('10.') ||
+    ip.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip) ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd')
+  );
+}
+
+function extractClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(fwd) ? fwd[0] : typeof fwd === 'string' ? fwd : '';
+  const first = raw.split(',')[0]?.trim() || req.ip || '';
+  return first.replace(/^::ffff:/, '');
+}
+
+async function resolveServerGeo(req: express.Request): Promise<{ city: string; region: string; country: string } | null> {
+  const appEngineCity = typeof req.headers['x-appengine-city'] === 'string' ? req.headers['x-appengine-city'].trim() : '';
+  const appEngineRegion = typeof req.headers['x-appengine-region'] === 'string' ? req.headers['x-appengine-region'].trim() : '';
+  const appEngineCountry = typeof req.headers['x-appengine-country'] === 'string' ? req.headers['x-appengine-country'].trim() : '';
+  if (appEngineCity && appEngineCity !== '?') {
+    return {
+      city: appEngineCity,
+      region: appEngineRegion && appEngineRegion !== '?' ? appEngineRegion : 'Desconocido',
+      country: appEngineCountry && appEngineCountry !== '?' ? appEngineCountry : 'Desconocido',
+    };
+  }
+
+  const ip = extractClientIp(req);
+  if (!ip || isPrivateIp(ip)) return null;
+
+  const cached = ipGeoCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { city: cached.city, region: cached.region, country: cached.country };
+  }
+
+  try {
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as any;
+      if (data && data.success !== false && data.city) {
+        const geo = {
+          city: String(data.city),
+          region: String(data.region || 'Desconocido'),
+          country: String(data.country || 'Desconocido'),
+        };
+        ipGeoCache.set(ip, { ...geo, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
+        return geo;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function detectDeviceType(ua: string): 'Mobile' | 'Tablet' | 'Desktop' {
+  const lower = (ua || '').toLowerCase();
+  if (/ipad|tablet|playbook|silk|(android(?!.*mobile))/.test(lower)) return 'Tablet';
+  if (/mobile|iphone|ipod|android|blackberry|opera mini|iemobile/.test(lower)) return 'Mobile';
+  return 'Desktop';
+}
+
+function filterAnalyticsSessions(query: any): AnalyticsSession[] {
+  const from = typeof query.from === 'string' ? query.from.trim() : '';
+  const to = typeof query.to === 'string' ? query.to.trim() : '';
+  const channel = typeof query.channel === 'string' ? query.channel.trim() : 'ALL';
+  const category = typeof query.category === 'string' ? query.category.trim() : 'ALL';
+  const country = typeof query.country === 'string' ? query.country.trim() : 'ALL';
+  const region = typeof query.region === 'string' ? query.region.trim() : 'ALL';
+  const city = typeof query.city === 'string' ? query.city.trim() : 'ALL';
+
+  return Array.from(analyticsSessions.values()).filter((s) => {
+    if (from && s.dateKey < from) return false;
+    if (to && s.dateKey > to) return false;
+    if (channel && channel !== 'ALL' && s.streamId !== channel && s.streamerName !== channel) return false;
+    if (category && category !== 'ALL' && s.category !== category) return false;
+    if (country && country !== 'ALL' && s.country !== country) return false;
+    if (region && region !== 'ALL' && s.region !== region) return false;
+    if (city && city !== 'ALL' && s.city !== city) return false;
+    return true;
+  });
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  app.use(express.text({ type: 'text/plain', limit: '64kb' }));
 
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1265,6 +1444,456 @@ async function startServer() {
       sessions.delete(viewerId);
     }
     res.json({ success: true });
+  });
+
+  // Real-time Audience & GEO Analytics Routes
+  app.post('/api/analytics/track', async (req, res) => {
+    try {
+      let body: any = req.body;
+      if (typeof body === 'string') {
+        try {
+          body = JSON.parse(body);
+        } catch {
+          body = {};
+        }
+      }
+      if (!body || typeof body !== 'object') body = {};
+
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim().slice(0, 120) : '';
+      const streamId = typeof body.streamId === 'string' ? body.streamId.trim().slice(0, 120) : '';
+      if (!sessionId || !streamId) {
+        res.status(400).json({ error: 'Missing sessionId or streamId' });
+        return;
+      }
+
+      const now = Date.now();
+      const existing = analyticsSessions.get(sessionId);
+      const rawDelta = Number(body.deltaSeconds);
+      const deltaSeconds =
+        Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(60, Math.round(rawDelta)) : 0;
+
+      let city = typeof body.city === 'string' && body.city.trim() ? body.city.trim().slice(0, 80) : '';
+      let region = typeof body.region === 'string' && body.region.trim() ? body.region.trim().slice(0, 80) : '';
+      let country = typeof body.country === 'string' && body.country.trim() ? body.country.trim().slice(0, 80) : '';
+      let locationSource =
+        typeof body.locationSource === 'string' && body.locationSource.trim()
+          ? body.locationSource.trim().slice(0, 24)
+          : 'unknown';
+
+      const hasValidClientGeo = Boolean(city && city !== 'Desconocido');
+      if (!hasValidClientGeo) {
+        if (existing && existing.city && existing.city !== 'Desconocido') {
+          city = existing.city;
+          region = existing.region;
+          country = existing.country;
+          locationSource = existing.locationSource;
+        } else {
+          const serverGeo = await resolveServerGeo(req);
+          if (serverGeo) {
+            city = serverGeo.city;
+            region = serverGeo.region;
+            country = serverGeo.country;
+            locationSource = 'server-ip';
+          }
+        }
+      }
+
+      const finalCity = city || 'Desconocido';
+      const finalRegion = region || 'Desconocido';
+      const finalCountry = country || 'Desconocido';
+
+      if (existing) {
+        // Clamp accumulated time so rapid duplicate calls cannot inflate watchSeconds
+        const maxElapsedSinceLast = Math.max(0, Math.round((now - existing.lastSeenAt) / 1000) + 5);
+        const safeDelta = Math.min(deltaSeconds, Math.max(15, maxElapsedSinceLast));
+        existing.lastSeenAt = now;
+        existing.watchSeconds += safeDelta;
+        if (typeof body.streamerName === 'string' && body.streamerName.trim()) {
+          existing.streamerName = body.streamerName.trim().slice(0, 120);
+        }
+        if (typeof body.title === 'string' && body.title.trim()) {
+          existing.title = body.title.trim().slice(0, 160);
+        }
+        if (typeof body.category === 'string' && body.category.trim()) {
+          existing.category = body.category.trim().slice(0, 60);
+        }
+        if (typeof body.programName === 'string' && body.programName.trim()) {
+          existing.programName = body.programName.trim().slice(0, 140);
+        }
+        if (typeof body.userId === 'string' && body.userId.trim()) {
+          existing.userId = body.userId.trim().slice(0, 120);
+        }
+        if (finalCity !== 'Desconocido' || existing.city === 'Desconocido') {
+          existing.city = finalCity;
+          existing.region = finalRegion;
+          existing.country = finalCountry;
+          existing.locationSource = locationSource;
+        }
+      } else {
+        const visitorId =
+          typeof body.visitorId === 'string' && body.visitorId.trim()
+            ? body.visitorId.trim().slice(0, 120)
+            : sessionId;
+        const ua = String(req.headers['user-agent'] || '');
+        const session: AnalyticsSession = {
+          sessionId,
+          visitorId,
+          userId: typeof body.userId === 'string' && body.userId.trim() ? body.userId.trim().slice(0, 120) : undefined,
+          streamId,
+          streamerName:
+            typeof body.streamerName === 'string' && body.streamerName.trim()
+              ? body.streamerName.trim().slice(0, 120)
+              : streamId,
+          title:
+            typeof body.title === 'string' && body.title.trim()
+              ? body.title.trim().slice(0, 160)
+              : 'Transmisión en vivo',
+          category:
+            typeof body.category === 'string' && body.category.trim()
+              ? body.category.trim().slice(0, 60)
+              : 'Streaming',
+          platform:
+            typeof body.platform === 'string' && body.platform.trim()
+              ? body.platform.trim().slice(0, 40)
+              : 'Otro',
+          programName:
+            typeof body.programName === 'string' && body.programName.trim()
+              ? body.programName.trim().slice(0, 140)
+              : undefined,
+          city: finalCity,
+          region: finalRegion,
+          country: finalCountry,
+          locationSource,
+          deviceType: detectDeviceType(ua),
+          startedAt: now,
+          lastSeenAt: now,
+          dateKey: formatArgDateKey(now),
+          hourOfDay: formatArgHour(now),
+          watchSeconds: deltaSeconds,
+        };
+        analyticsSessions.set(sessionId, session);
+      }
+
+      scheduleAnalyticsSave();
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Analytics error' });
+    }
+  });
+
+  app.get('/api/analytics/summary', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const allSessions = Array.from(analyticsSessions.values());
+    const filtered = filterAnalyticsSessions(req.query);
+    const now = Date.now();
+
+    const uniqueVisitorsSet = new Set<string>();
+    const activeChannelsSet = new Set<string>();
+    const activeVisitorsSet = new Set<string>();
+    let totalWatchSeconds = 0;
+
+    const countryMap = new Map<string, { views: number; visitors: Set<string>; watchSeconds: number }>();
+    const regionMap = new Map<string, { region: string; country: string; views: number; visitors: Set<string>; watchSeconds: number }>();
+    const cityMap = new Map<string, { city: string; region: string; country: string; views: number; visitors: Set<string>; watchSeconds: number }>();
+    const channelMap = new Map<
+      string,
+      {
+        streamId: string;
+        streamerName: string;
+        category: string;
+        views: number;
+        visitors: Set<string>;
+        watchSeconds: number;
+        lastSeenAt: number;
+        cityCounts: Map<string, number>;
+      }
+    >();
+    const categoryMap = new Map<string, { views: number; watchSeconds: number }>();
+    const dateMap = new Map<string, { views: number; visitors: Set<string>; watchSeconds: number }>();
+    const hourMap = Array.from({ length: 24 }, (_, hour) => ({ hour, views: 0, watchSeconds: 0 }));
+    const deviceMap = new Map<string, { views: number; watchSeconds: number }>();
+
+    for (const s of filtered) {
+      const vKey = s.userId || s.visitorId;
+      uniqueVisitorsSet.add(vKey);
+      totalWatchSeconds += s.watchSeconds;
+
+      if (now - s.lastSeenAt <= 45000) {
+        activeVisitorsSet.add(vKey);
+        activeChannelsSet.add(s.streamId);
+      }
+
+      // Country
+      const cName = s.country || 'Desconocido';
+      const cEntry = countryMap.get(cName) || { views: 0, visitors: new Set<string>(), watchSeconds: 0 };
+      cEntry.views += 1;
+      cEntry.visitors.add(vKey);
+      cEntry.watchSeconds += s.watchSeconds;
+      countryMap.set(cName, cEntry);
+
+      // Region
+      const rName = s.region || 'Desconocido';
+      const rKey = `${rName}__${cName}`;
+      const rEntry = regionMap.get(rKey) || {
+        region: rName,
+        country: cName,
+        views: 0,
+        visitors: new Set<string>(),
+        watchSeconds: 0,
+      };
+      rEntry.views += 1;
+      rEntry.visitors.add(vKey);
+      rEntry.watchSeconds += s.watchSeconds;
+      regionMap.set(rKey, rEntry);
+
+      // City
+      const cityName = s.city || 'Desconocido';
+      const cityKey = `${cityName}__${rName}__${cName}`;
+      const cityEntry = cityMap.get(cityKey) || {
+        city: cityName,
+        region: rName,
+        country: cName,
+        views: 0,
+        visitors: new Set<string>(),
+        watchSeconds: 0,
+      };
+      cityEntry.views += 1;
+      cityEntry.visitors.add(vKey);
+      cityEntry.watchSeconds += s.watchSeconds;
+      cityMap.set(cityKey, cityEntry);
+
+      // Channel
+      const chEntry = channelMap.get(s.streamId) || {
+        streamId: s.streamId,
+        streamerName: s.streamerName || s.streamId,
+        category: s.category || 'Streaming',
+        views: 0,
+        visitors: new Set<string>(),
+        watchSeconds: 0,
+        lastSeenAt: 0,
+        cityCounts: new Map<string, number>(),
+      };
+      chEntry.views += 1;
+      chEntry.visitors.add(vKey);
+      chEntry.watchSeconds += s.watchSeconds;
+      if (s.lastSeenAt > chEntry.lastSeenAt) chEntry.lastSeenAt = s.lastSeenAt;
+      if (cityName && cityName !== 'Desconocido') {
+        chEntry.cityCounts.set(cityName, (chEntry.cityCounts.get(cityName) || 0) + 1);
+      }
+      channelMap.set(s.streamId, chEntry);
+
+      // Category
+      const catName = s.category || 'Streaming';
+      const catEntry = categoryMap.get(catName) || { views: 0, watchSeconds: 0 };
+      catEntry.views += 1;
+      catEntry.watchSeconds += s.watchSeconds;
+      categoryMap.set(catName, catEntry);
+
+      // Date
+      const dEntry = dateMap.get(s.dateKey) || { views: 0, visitors: new Set<string>(), watchSeconds: 0 };
+      dEntry.views += 1;
+      dEntry.visitors.add(vKey);
+      dEntry.watchSeconds += s.watchSeconds;
+      dateMap.set(s.dateKey, dEntry);
+
+      // Hour
+      const hr = Math.max(0, Math.min(23, Number(s.hourOfDay) || 0));
+      hourMap[hr].views += 1;
+      hourMap[hr].watchSeconds += s.watchSeconds;
+
+      // Device
+      const dev = s.deviceType || 'Desktop';
+      const devEntry = deviceMap.get(dev) || { views: 0, watchSeconds: 0 };
+      devEntry.views += 1;
+      devEntry.watchSeconds += s.watchSeconds;
+      deviceMap.set(dev, devEntry);
+    }
+
+    const totalViews = filtered.length;
+    const pct = (n: number) => (totalViews > 0 ? Math.round((n / totalViews) * 1000) / 10 : 0);
+
+    const byCountry = Array.from(countryMap.entries())
+      .map(([country, v]) => ({
+        country,
+        views: v.views,
+        uniqueVisitors: v.visitors.size,
+        watchSeconds: v.watchSeconds,
+        sharePct: pct(v.views),
+      }))
+      .sort((a, b) => b.views - a.views || b.watchSeconds - a.watchSeconds);
+
+    const byRegion = Array.from(regionMap.values())
+      .map((v) => ({
+        region: v.region,
+        country: v.country,
+        views: v.views,
+        uniqueVisitors: v.visitors.size,
+        watchSeconds: v.watchSeconds,
+        sharePct: pct(v.views),
+      }))
+      .sort((a, b) => b.views - a.views || b.watchSeconds - a.watchSeconds);
+
+    const byCity = Array.from(cityMap.values())
+      .map((v) => ({
+        city: v.city,
+        region: v.region,
+        country: v.country,
+        views: v.views,
+        uniqueVisitors: v.visitors.size,
+        watchSeconds: v.watchSeconds,
+        sharePct: pct(v.views),
+      }))
+      .sort((a, b) => b.views - a.views || b.watchSeconds - a.watchSeconds);
+
+    const byChannel = Array.from(channelMap.values())
+      .map((v) => {
+        let topCity = 'Desconocido';
+        let topCityCount = 0;
+        for (const [cName, cnt] of v.cityCounts.entries()) {
+          if (cnt > topCityCount) {
+            topCityCount = cnt;
+            topCity = cName;
+          }
+        }
+        return {
+          streamId: v.streamId,
+          streamerName: v.streamerName,
+          category: v.category,
+          views: v.views,
+          uniqueVisitors: v.visitors.size,
+          watchSeconds: v.watchSeconds,
+          avgWatchSeconds: v.views > 0 ? Math.round(v.watchSeconds / v.views) : 0,
+          lastSeenAt: v.lastSeenAt,
+          topCity,
+        };
+      })
+      .sort((a, b) => b.watchSeconds - a.watchSeconds || b.views - a.views);
+
+    const byCategory = Array.from(categoryMap.entries())
+      .map(([category, v]) => ({
+        category,
+        views: v.views,
+        watchSeconds: v.watchSeconds,
+        sharePct: pct(v.views),
+      }))
+      .sort((a, b) => b.views - a.views);
+
+    const byDate = Array.from(dateMap.entries())
+      .map(([date, v]) => ({
+        date,
+        views: v.views,
+        uniqueVisitors: v.visitors.size,
+        watchSeconds: v.watchSeconds,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const byDevice = Array.from(deviceMap.entries())
+      .map(([deviceType, v]) => ({
+        deviceType,
+        views: v.views,
+        watchSeconds: v.watchSeconds,
+        sharePct: pct(v.views),
+      }))
+      .sort((a, b) => b.views - a.views);
+
+    const recentSessions = filtered
+      .slice()
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .slice(0, 100)
+      .map((s) => ({
+        ...s,
+        isActiveNow: now - s.lastSeenAt <= 45000,
+      }));
+
+    // Distinct filter options across all stored real sessions
+    const optChannels = new Map<string, string>();
+    const optCategories = new Set<string>();
+    const optCountries = new Set<string>();
+    const optRegions = new Set<string>();
+    const optCities = new Set<string>();
+    for (const s of allSessions) {
+      optChannels.set(s.streamId, s.streamerName || s.streamId);
+      if (s.category) optCategories.add(s.category);
+      if (s.country) optCountries.add(s.country);
+      if (s.region) optRegions.add(s.region);
+      if (s.city) optCities.add(s.city);
+    }
+
+    res.json({
+      totals: {
+        totalViews,
+        uniqueVisitors: uniqueVisitorsSet.size,
+        totalWatchSeconds,
+        avgWatchSeconds: totalViews > 0 ? Math.round(totalWatchSeconds / totalViews) : 0,
+        activeNow: activeVisitorsSet.size,
+        activeChannels: activeChannelsSet.size,
+      },
+      byGeo: {
+        byCountry,
+        byRegion,
+        byCity,
+      },
+      byChannel,
+      byCategory,
+      byDate,
+      byHour: hourMap,
+      byDevice,
+      recentSessions,
+      filterOptions: {
+        channels: Array.from(optChannels.entries())
+          .map(([id, name]) => ({ id, name }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+        categories: Array.from(optCategories).sort(),
+        countries: Array.from(optCountries).sort(),
+        regions: Array.from(optRegions).sort(),
+        cities: Array.from(optCities).sort(),
+      },
+    });
+  });
+
+  app.get('/api/analytics/export.csv', (req, res) => {
+    const filtered = filterAnalyticsSessions(req.query).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+    const esc = (val: any) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const header = [
+      'Fecha',
+      'Hora (ARG)',
+      'Canal',
+      'Titulo',
+      'Categoria',
+      'Plataforma',
+      'Programa',
+      'Ciudad',
+      'Provincia/Region',
+      'Pais',
+      'Fuente Geo',
+      'Dispositivo',
+      'Segundos Vistos',
+      'Minutos Vistos',
+      'ID Sesion',
+    ].join(',');
+    const lines = filtered.map((s) =>
+      [
+        esc(s.dateKey),
+        esc(`${String(s.hourOfDay).padStart(2, '0')}:00`),
+        esc(s.streamerName),
+        esc(s.title),
+        esc(s.category),
+        esc(s.platform),
+        esc(s.programName || ''),
+        esc(s.city),
+        esc(s.region),
+        esc(s.country),
+        esc(s.locationSource),
+        esc(s.deviceType),
+        s.watchSeconds,
+        (s.watchSeconds / 60).toFixed(2),
+        esc(s.sessionId),
+      ].join(',')
+    );
+    const csv = '\uFEFF' + [header, ...lines].join('\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="streamflix-audiencia-geo.csv"');
+    res.send(csv);
   });
 
   if (process.env.NODE_ENV !== 'production') {

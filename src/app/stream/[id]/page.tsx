@@ -47,6 +47,7 @@ import {
   requestBrowserGpsLocation,
   saveUserLocation,
 } from '@/lib/geolocation';
+import { getOrCreateVisitorId, sendAnalyticsTrack } from '@/lib/analytics';
 
 const XIcon = (props: React.SVGProps<SVGSVGElement>) => (
   <svg {...props} xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="currentColor">
@@ -68,9 +69,13 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   const { user } = useUser();
   const firestore = useFirestore();
   const [userLocation, setUserLocation] = useState<GeoLocation | null>(null);
+  const [locationSource, setLocationSource] = useState<'gps' | 'manual' | 'ip' | 'unknown'>('unknown');
   const [isLocatingGps, setIsLocatingGps] = useState(false);
   const [isEditingCity, setIsEditingCity] = useState(false);
   const [cityDraft, setCityDraft] = useState('');
+  const analyticsSessionRef = useRef<{ streamId: string; sessionId: string; visitorId: string; lastTickMs: number } | null>(null);
+  const latestGeoRef = useRef<{ location: GeoLocation | null; source: string }>({ location: null, source: 'unknown' });
+  const latestMetaRef = useRef<{ userId?: string; programName?: string }>({});
 
   const streamRef = useMemoFirebase(
     () => (firestore && streamId ? doc(firestore, 'streams', streamId) : null),
@@ -348,6 +353,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
       const saved = getSavedUserLocation();
       if (saved && !cancelled) {
         setUserLocation(saved.location);
+        setLocationSource(saved.source);
         if (saved.source === 'manual' || saved.source === 'gps') {
           return;
         }
@@ -360,6 +366,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
             const gpsLoc = await requestBrowserGpsLocation();
             if (!cancelled) {
               setUserLocation(gpsLoc);
+              setLocationSource('gps');
               return;
             }
           }
@@ -371,8 +378,10 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
         if (ipLoc) {
           saveUserLocation(ipLoc, 'ip');
           setUserLocation(ipLoc);
+          setLocationSource('ip');
         } else if (!saved) {
           setUserLocation({ country: 'Desconocido', region: 'Desconocido', city: 'Desconocido' });
+          setLocationSource('unknown');
         }
       }
     };
@@ -388,6 +397,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     try {
       const gpsLoc = await requestBrowserGpsLocation();
       setUserLocation(gpsLoc);
+      setLocationSource('gps');
       setIsEditingCity(false);
       toast({
         title: 'Ubicación actualizada',
@@ -416,6 +426,7 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
     };
     saveUserLocation(nextLoc, 'manual');
     setUserLocation(nextLoc);
+    setLocationSource('manual');
     setIsEditingCity(false);
     toast({
       title: 'Ciudad guardada',
@@ -424,39 +435,127 @@ export function StreamPageContent({ streamId }: { streamId: string }) {
   };
 
   useEffect(() => {
-    if (!stream?.id || !firestore) return;
-    
-    const record = () => {
-      const uId = user?.uid || 'anon_' + Math.random().toString(36).substring(2, 7);
-      
-      const dataToStore: any = {
-        userId: uId, 
-        streamId: stream.id, 
-        streamerName: stream.streamer, 
-        lastViewed: serverTimestamp(), 
-        viewCount: increment(1), 
-        watchTimeSeconds: increment(30)
-      };
+    latestGeoRef.current = { location: userLocation, source: locationSource };
+    const sess = analyticsSessionRef.current;
+    if (sess && stream?.id === sess.streamId && userLocation?.city && userLocation.city !== 'Desconocido') {
+      sendAnalyticsTrack({
+        sessionId: sess.sessionId,
+        visitorId: sess.visitorId,
+        userId: latestMetaRef.current.userId,
+        streamId: stream.id,
+        streamerName: stream.streamer,
+        title: stream.title,
+        category: stream.category,
+        platform: stream.platform,
+        programName: latestMetaRef.current.programName,
+        city: userLocation.city,
+        region: userLocation.region,
+        country: userLocation.country,
+        locationSource,
+        deltaSeconds: 0,
+      });
+    }
+  }, [userLocation, locationSource, stream?.id, stream?.streamer, stream?.title, stream?.category, stream?.platform]);
 
-      if (userLocation) {
-        dataToStore.location = {
-          country: userLocation.country || 'Desconocido',
-          region: userLocation.region || 'Desconocido',
-          city: userLocation.city || 'Desconocido'
-        };
-      }
+  useEffect(() => {
+    latestMetaRef.current = {
+      userId: user?.uid,
+      programName: currentProgram?.title,
+    };
+  }, [user?.uid, currentProgram?.title]);
 
-      if (currentProgram) {
-        dataToStore.programName = currentProgram.title || 'Programa Desconocido';
-      }
+  useEffect(() => {
+    if (!stream?.id) return;
 
-      setDoc(doc(firestore, 'audience_logs_v2', `${uId}_${stream.id}_${Date.now()}`), dataToStore, { merge: true }).catch(() => {});
+    const visitorId = getOrCreateVisitorId();
+    const sessionId = `${visitorId}_${stream.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    analyticsSessionRef.current = {
+      streamId: stream.id,
+      sessionId,
+      visitorId,
+      lastTickMs: Date.now(),
     };
 
-    record();
-    const inv = setInterval(record, 30000);
-    return () => clearInterval(inv);
-  }, [user?.uid, stream?.id, stream?.streamer, firestore, userLocation?.city, currentProgram?.title]);
+    let firestoreInitialized = false;
+
+    const sendPulse = (isFinal = false) => {
+      const sess = analyticsSessionRef.current;
+      if (!sess || sess.sessionId !== sessionId) return;
+
+      const now = Date.now();
+      const elapsedSec = Math.max(0, Math.min(60, Math.round((now - sess.lastTickMs) / 1000)));
+      sess.lastTickMs = now;
+
+      const geo = latestGeoRef.current.location;
+      const src = latestGeoRef.current.source;
+      const meta = latestMetaRef.current;
+
+      sendAnalyticsTrack(
+        {
+          sessionId,
+          visitorId,
+          userId: meta.userId,
+          streamId: stream.id,
+          streamerName: stream.streamer,
+          title: stream.title,
+          category: stream.category,
+          platform: stream.platform,
+          programName: meta.programName,
+          city: geo?.city || 'Desconocido',
+          region: geo?.region || 'Desconocido',
+          country: geo?.country || 'Desconocido',
+          locationSource: src,
+          deltaSeconds: elapsedSec,
+        },
+        isFinal
+      );
+
+      if (firestore && (meta.userId || !isFinal)) {
+        const docData: any = {
+          userId: meta.userId || visitorId,
+          streamId: stream.id,
+          streamerName: stream.streamer,
+          lastViewed: serverTimestamp(),
+          watchTimeSeconds: increment(elapsedSec),
+        };
+        if (!firestoreInitialized) {
+          docData.viewCount = increment(1);
+          firestoreInitialized = true;
+        }
+        if (geo) {
+          docData.location = {
+            country: geo.country || 'Desconocido',
+            region: geo.region || 'Desconocido',
+            city: geo.city || 'Desconocido',
+          };
+        }
+        if (meta.programName) {
+          docData.programName = meta.programName;
+        }
+        setDoc(doc(firestore, 'audience_logs_v2', sessionId), docData, { merge: true }).catch(() => {});
+      }
+    };
+
+    // Registro inmediato al abrir el canal
+    sendPulse(false);
+
+    const inv = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        sendPulse(false);
+      } else if (analyticsSessionRef.current) {
+        analyticsSessionRef.current.lastTickMs = Date.now();
+      }
+    }, 15000);
+
+    const handlePageHide = () => sendPulse(true);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      clearInterval(inv);
+      window.removeEventListener('pagehide', handlePageHide);
+      sendPulse(true);
+    };
+  }, [stream?.id, stream?.streamer, stream?.title, stream?.category, stream?.platform, firestore]);
 
   useEffect(() => {
     if (!stream?.platformChannelId && !stream?.liveVideoId) return;

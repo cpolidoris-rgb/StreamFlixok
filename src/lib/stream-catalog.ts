@@ -925,7 +925,9 @@ export function enrichStream(raw: Stream): Stream {
       (raw.streamUrl && raw.streamUrl.trim().length > 0 ? raw.streamUrl : ''),
     thumbnailUrl:
       normalizedRawThumb &&
-      normalizedRawThumb.startsWith('http') &&
+      (normalizedRawThumb.startsWith('http') ||
+        normalizedRawThumb.startsWith('data:image/') ||
+        normalizedRawThumb.startsWith('/')) &&
       !normalizedRawThumb.includes('unsplash.com')
         ? normalizedRawThumb
         : normalizeImageUrl(master.thumbnailUrl || raw.thumbnailUrl),
