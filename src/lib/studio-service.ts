@@ -38,10 +38,19 @@ let cachedGlobalBroadcast: StudioBroadcast | null = null;
 let lastKnownBroadcastPayload: Record<string, any> | null = null;
 let lastBroadcastIsPrivate = false;
 
-function resolveSameOriginBase(hostOrigin?: string): string {
+function resolveSameOriginBase(hostOrigin?: string, allowCrossOrigin = false): string {
   if (typeof window === 'undefined' || !hostOrigin) return '';
   try {
-    return hostOrigin === window.location.origin ? '' : '';
+    const clean = hostOrigin.replace(/\/+$/, '');
+    if (clean === window.location.origin) return '';
+    if (
+      allowCrossOrigin &&
+      clean.startsWith('https://') &&
+      !clean.includes('://ais-dev-')
+    ) {
+      return clean;
+    }
+    return '';
   } catch {
     return '';
   }
@@ -123,8 +132,9 @@ export async function sendStudioHeartbeat(
   broadcastId: string,
   meta?: Partial<StudioBroadcastData>,
   auth?: StudioRequestAuth
-): Promise<number> {
+): Promise<{ viewersCount: number; needsUniversalFallback: boolean }> {
   let serverViewers = 0;
+  let needsUniversalFallback = false;
 
   if (meta && lastKnownBroadcastPayload && !lastBroadcastIsPrivate) {
     lastKnownBroadcastPayload = {
@@ -153,13 +163,16 @@ export async function sendStudioHeartbeat(
       if (typeof json.viewersCount === 'number') {
         serverViewers = json.viewersCount;
       }
+      if (json.needsUniversalFallback) {
+        needsUniversalFallback = true;
+      }
     }
   } catch {}
 
   // 2. Global Cloud Discovery ONLY for public broadcasts
   const isPrivateId = broadcastId.startsWith('evt_') || broadcastId.startsWith('studio_priv_');
   const now = Date.now();
-  if (!lastBroadcastIsPrivate && !isPrivateId && now - lastGlobalPutAt >= 30000) {
+  if (!lastBroadcastIsPrivate && !isPrivateId && now - lastGlobalPutAt >= 15000) {
     lastGlobalPutAt = now;
     try {
       const payload = {
@@ -184,7 +197,7 @@ export async function sendStudioHeartbeat(
     } catch {}
   }
 
-  return serverViewers;
+  return { viewersCount: serverViewers, needsUniversalFallback };
 }
 
 export async function stopStudioBroadcast(
@@ -232,8 +245,8 @@ export async function stopStudioBroadcast(
 
 async function fetchGlobalCloudBroadcast(force = false): Promise<StudioBroadcast | null> {
   const now = Date.now();
-  if (!force && now - lastGlobalGetAt < 30000) {
-    if (cachedGlobalBroadcast && (cachedGlobalBroadcast as any).lastSeen > now - 60000) {
+  if (!force && now - lastGlobalGetAt < 15000) {
+    if (cachedGlobalBroadcast && (cachedGlobalBroadcast as any).lastSeen > now - 75000) {
       return cachedGlobalBroadcast;
     }
     return null;
@@ -251,7 +264,7 @@ async function fetchGlobalCloudBroadcast(force = false): Promise<StudioBroadcast
         data &&
         typeof data.id === 'string' &&
         data.situation === 'live' &&
-        data.lastSeen > Date.now() - 45000 &&
+        data.lastSeen > Date.now() - 75000 &&
         (!data.accessMode || data.accessMode === 'public')
       ) {
         cachedGlobalBroadcast = data as StudioBroadcast;
@@ -568,8 +581,9 @@ export async function pushRelayChunk(
   mimeType: string,
   chunk: Blob,
   isKeyframe = false,
-  auth?: StudioRequestAuth
-): Promise<{ ok: boolean; needsUniversalFallback?: boolean }> {
+  auth?: StudioRequestAuth,
+  segmentId = 0
+): Promise<{ ok: boolean; needsUniversalFallback?: boolean; forceUniversal?: boolean }> {
   try {
     const res = await fetch('/api/studio/relay/chunk', {
       method: 'POST',
@@ -580,6 +594,7 @@ export async function pushRelayChunk(
         'X-Relay-Seq': String(seq),
         'X-Relay-Mime': mimeType,
         'X-Relay-Keyframe': isKeyframe ? '1' : '0',
+        'X-Relay-Segment': String(segmentId),
         ...buildAuthHeaders(auth),
       },
       body: chunk,
@@ -595,9 +610,9 @@ export async function pushRelayFrame(
   broadcastId: string,
   frameBlob: Blob,
   auth?: StudioRequestAuth
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await fetch('/api/studio/relay/frame', {
+    const res = await fetch('/api/studio/relay/frame', {
       method: 'POST',
       headers: {
         'Content-Type': 'image/jpeg',
@@ -606,16 +621,19 @@ export async function pushRelayFrame(
       },
       body: frameBlob,
     });
-  } catch {}
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function pushRelayAudio(
   broadcastId: string,
   wavBlob: Blob,
   auth?: StudioRequestAuth
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await fetch('/api/studio/relay/audio', {
+    const res = await fetch('/api/studio/relay/audio', {
       method: 'POST',
       headers: {
         'Content-Type': 'audio/wav',
@@ -624,19 +642,23 @@ export async function pushRelayAudio(
       },
       body: wavBlob,
     });
-  } catch {}
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export interface RelayChunksResponse {
   active: boolean;
   locked?: boolean;
   error?: string;
+  forceUniversal?: boolean;
   reset?: boolean;
   sessionId?: string;
   mimeType?: string;
   latestSeq?: number;
   initB64?: string | null;
-  chunks?: Array<{ seq: number; b64: string }>;
+  chunks?: Array<{ seq: number; b64: string; initB64?: string }>;
   frameSeq?: number;
   frameB64?: string | null;
   audioSeq?: number;
@@ -650,33 +672,47 @@ export async function fetchRelayChunks(
   after: number,
   mode: 'mse' | 'universal' = 'mse',
   audioAfter = -1,
-  auth?: StudioRequestAuth
+  auth?: StudioRequestAuth,
+  hostOrigin?: string
 ): Promise<RelayChunksResponse | null> {
-  try {
-    const qs = new URLSearchParams({
-      id: broadcastId,
-      viewerId,
-      session,
-      after: String(after),
-      audioAfter: String(audioAfter),
-      mode,
-    });
-    if (auth?.accessPass) qs.set('pass', auth.accessPass);
-    const res = await fetch(`/api/studio/relay/chunks?${qs.toString()}`, {
-      cache: 'no-store',
-      headers: buildAuthHeaders(auth),
-    });
-    if (res.status === 403) {
-      const json = await res.json().catch(() => ({}));
-      return {
-        active: false,
-        locked: true,
-        error: json?.error || 'ACCESS_REQUIRED',
-      };
+  const tryFetch = async (baseUrl: string): Promise<RelayChunksResponse | null> => {
+    try {
+      const qs = new URLSearchParams({
+        id: broadcastId,
+        viewerId,
+        session,
+        after: String(after),
+        audioAfter: String(audioAfter),
+        mode,
+      });
+      if (auth?.accessPass) qs.set('pass', auth.accessPass);
+      const res = await fetch(`${baseUrl}/api/studio/relay/chunks?${qs.toString()}`, {
+        cache: 'no-store',
+        headers: buildAuthHeaders(auth),
+      });
+      if (res.status === 403) {
+        const json = await res.json().catch(() => ({}));
+        return {
+          active: false,
+          locked: true,
+          error: json?.error || 'ACCESS_REQUIRED',
+        };
+      }
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
     }
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+  };
+
+  const localRes = await tryFetch('');
+  if (localRes && (localRes.active || localRes.locked)) {
+    return localRes;
   }
+  const crossBase = resolveSameOriginBase(hostOrigin, true);
+  if (crossBase) {
+    const remoteRes = await tryFetch(crossBase);
+    if (remoteRes) return remoteRes;
+  }
+  return localRes;
 }

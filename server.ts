@@ -381,6 +381,7 @@ interface ServerStudioBroadcast {
   category: string;
   description: string;
   thumbnailUrl: string;
+  hostOrigin?: string;
   hostPeerId?: string;
   roomPeerId?: string;
   accessMode?: 'public' | 'private_free' | 'paid';
@@ -417,6 +418,8 @@ interface RelayChunk {
   clusterOffset?: number;
   startsWithEbml?: boolean;
   isKeyframeReset?: boolean;
+  segmentId?: number;
+  segmentInitHeader?: Buffer | null;
 }
 
 interface RelayAudioChunk {
@@ -429,6 +432,10 @@ interface RelayStreamState {
   sessionId: string;
   mimeType: string;
   initHeader: Buffer | null;
+  activeSegmentInit: Buffer | null;
+  currentSegment: number;
+  pendingNextKeyframeReset: boolean;
+  forceUniversal: boolean;
   chunks: RelayChunk[];
   latestSeq: number;
   updatedAt: number;
@@ -1330,6 +1337,11 @@ async function startServer() {
 
     const hostControlSecret = crypto.randomBytes(24).toString('hex');
 
+    const sanitizedHostOrigin =
+      typeof body.hostOrigin === 'string' && /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(body.hostOrigin.trim())
+        ? body.hostOrigin.trim()
+        : undefined;
+
     const broadcast: ServerStudioBroadcast = {
       id,
       title:
@@ -1347,6 +1359,7 @@ async function startServer() {
         (typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'Streaming'),
       description: existingEvent?.description || (typeof body.description === 'string' ? body.description : ''),
       thumbnailUrl: sanitizeImageInput(existingEvent?.thumbnailUrl || body.thumbnailUrl),
+      hostOrigin: sanitizedHostOrigin,
       hostPeerId: typeof body.hostPeerId === 'string' ? body.hostPeerId : undefined,
       roomPeerId: typeof body.roomPeerId === 'string' ? body.roomPeerId : undefined,
       accessMode: finalAccessMode,
@@ -1441,7 +1454,7 @@ async function startServer() {
     res.json({
       success: true,
       viewersCount: viewers,
-      needsUniversalFallback: Boolean(relay && now < relay.universalRequestedUntil),
+      needsUniversalFallback: Boolean(relay && (relay.forceUniversal || now < relay.universalRequestedUntil)),
     });
   });
 
@@ -1478,7 +1491,7 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     const now = Date.now();
     for (const [id, b] of studioBroadcasts.entries()) {
-      if (now - b.lastHeartbeat > 35000) {
+      if (now - b.lastHeartbeat > 45000) {
         studioBroadcasts.delete(id);
         studioViewerSessions.delete(id);
         studioRelayStreams.delete(id);
@@ -1496,7 +1509,7 @@ async function startServer() {
         const relay = studioRelayStreams.get(b.id);
         return {
           ...sanitizeBroadcastForClient(b),
-          hasLiveRelay: Boolean(relay && now - relay.updatedAt <= 20000),
+          hasLiveRelay: Boolean(relay && now - relay.updatedAt <= 25000),
         };
       });
 
@@ -1513,7 +1526,7 @@ async function startServer() {
     }
 
     const b = studioBroadcasts.get(id);
-    if (b && Date.now() - b.lastHeartbeat > 35000) {
+    if (b && Date.now() - b.lastHeartbeat > 45000) {
       studioBroadcasts.delete(id);
       studioViewerSessions.delete(id);
       studioRelayStreams.delete(id);
@@ -1535,6 +1548,7 @@ async function startServer() {
       const seq = Number(req.headers['x-relay-seq'] || '0');
       const mimeType = String(req.headers['x-relay-mime'] || 'video/webm;codecs=vp8,opus');
       const isKeyframeReset = String(req.headers['x-relay-keyframe'] || '') === '1';
+      const headerSegment = Number(req.headers['x-relay-segment'] || '-1');
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
 
       if (!broadcastId || !sessionId || !Number.isFinite(seq) || buf.length === 0) {
@@ -1554,6 +1568,10 @@ async function startServer() {
           sessionId,
           mimeType,
           initHeader: null,
+          activeSegmentInit: null,
+          currentSegment: 0,
+          pendingNextKeyframeReset: false,
+          forceUniversal: false,
           chunks: [],
           latestSeq: -1,
           updatedAt: now,
@@ -1570,64 +1588,94 @@ async function startServer() {
       state.updatedAt = now;
       state.mimeType = mimeType;
 
+      const isWebm = mimeType.toLowerCase().includes('webm');
+      if (!isWebm) {
+        // Safari/iOS MediaRecorder outputs fragmented/unfragmented MP4 that isn't cross-browser MSE streamable
+        state.forceUniversal = true;
+        state.universalRequestedUntil = Math.max(state.universalRequestedUntil, now + 20000);
+        if (seq > state.latestSeq) state.latestSeq = seq;
+        const b = studioBroadcasts.get(broadcastId);
+        if (b) b.lastHeartbeat = now;
+        res.json({
+          ok: true,
+          forceUniversal: true,
+          needsUniversalFallback: true,
+        });
+        return;
+      }
+
       const startsWithEbml =
         buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
 
-      if (seq === 0) {
-        if (mimeType.includes('webm')) {
+      if (!state.chunks.some((c) => c.seq === seq)) {
+        if (seq === 0 || startsWithEbml) {
           const { initHeader, mediaPart } = splitWebmInitHeader(buf);
-          state.initHeader = Buffer.from(initHeader);
+          const cleanInit = Buffer.from(initHeader);
+          if (seq > 0 || (Number.isFinite(headerSegment) && headerSegment > state.currentSegment)) {
+            state.currentSegment =
+              Number.isFinite(headerSegment) && headerSegment > state.currentSegment
+                ? headerSegment
+                : state.currentSegment + 1;
+          }
+          state.initHeader = cleanInit;
+          state.activeSegmentInit = cleanInit;
+
           if (mediaPart && mediaPart.length > 0) {
             const clusterBuf = Buffer.from(mediaPart);
             const cOff = findWebmClusterOffset(clusterBuf, 0);
+            state.pendingNextKeyframeReset = cOff === -1;
             state.chunks.push({
-              seq: 0,
+              seq,
               data: clusterBuf,
               ts: now,
               hasCluster: cOff !== -1,
               clusterOffset: cOff !== -1 ? cOff : 0,
               startsWithEbml: false,
               isKeyframeReset: true,
+              segmentId: state.currentSegment,
+              segmentInitHeader: cleanInit,
             });
+          } else {
+            // EBML+Tracks header arrived alone without a Cluster; attach initHeader onto the next Cluster chunk
+            state.pendingNextKeyframeReset = true;
           }
         } else {
-          state.initHeader = Buffer.from(buf);
+          const chunkCopy = Buffer.from(buf);
+          const cOff = findWebmClusterOffset(chunkCopy, 0);
+          const isKfReset = Boolean(state.pendingNextKeyframeReset || isKeyframeReset);
+          if (state.pendingNextKeyframeReset && cOff !== -1) {
+            state.pendingNextKeyframeReset = false;
+          }
           state.chunks.push({
-            seq: 0,
-            data: Buffer.from(buf),
+            seq,
+            data: chunkCopy,
             ts: now,
-            hasCluster: true,
-            clusterOffset: 0,
+            hasCluster: cOff !== -1,
+            clusterOffset: cOff !== -1 ? cOff : 0,
             startsWithEbml: false,
-            isKeyframeReset: true,
+            isKeyframeReset: isKfReset,
+            segmentId: state.currentSegment,
+            segmentInitHeader: state.activeSegmentInit || state.initHeader,
           });
         }
-        state.latestSeq = 0;
-      } else {
-        const chunkCopy = Buffer.from(buf);
-        const cOff = mimeType.includes('webm') ? findWebmClusterOffset(chunkCopy, 0) : 0;
-        state.chunks.push({
-          seq,
-          data: chunkCopy,
-          ts: now,
-          hasCluster: cOff !== -1,
-          clusterOffset: cOff !== -1 ? cOff : 0,
-          startsWithEbml,
-          isKeyframeReset: isKeyframeReset || startsWithEbml,
-        });
-        if (seq > state.latestSeq) state.latestSeq = seq;
-        if (state.chunks.length > 50) {
-          let latestKeyframeIdx = -1;
-          for (let i = state.chunks.length - 1; i >= 0; i--) {
-            if (state.chunks[i].isKeyframeReset || state.chunks[i].hasCluster) {
-              latestKeyframeIdx = i;
-              break;
+
+        if (seq < state.latestSeq) {
+          state.chunks.sort((a, b) => a.seq - b.seq);
+        } else {
+          state.latestSeq = seq;
+        }
+
+        if (state.chunks.length > 65) {
+          let trimIdx = -1;
+          for (let i = state.chunks.length - 5; i >= 0; i--) {
+            if (state.chunks[i].isKeyframeReset && state.chunks[i].hasCluster) {
+              trimIdx = i;
+              if (state.chunks.length - i >= 18) {
+                break;
+              }
             }
           }
-          const trimTarget =
-            latestKeyframeIdx !== -1 && state.chunks.length - latestKeyframeIdx <= 80
-              ? Math.min(state.chunks.length - 30, latestKeyframeIdx)
-              : state.chunks.length - 30;
+          const trimTarget = trimIdx > 0 ? Math.min(state.chunks.length - 18, trimIdx) : state.chunks.length - 30;
           if (trimTarget > 0) {
             state.chunks.splice(0, trimTarget);
           }
@@ -1641,6 +1689,7 @@ async function startServer() {
 
       res.json({
         ok: true,
+        forceUniversal: false,
         needsUniversalFallback: now < state.universalRequestedUntil,
       });
     }
@@ -1667,6 +1716,10 @@ async function startServer() {
           sessionId: 'frame_' + now,
           mimeType: 'image/jpeg',
           initHeader: null,
+          activeSegmentInit: null,
+          currentSegment: 0,
+          pendingNextKeyframeReset: false,
+          forceUniversal: false,
           chunks: [],
           latestSeq: -1,
           updatedAt: now,
@@ -1682,6 +1735,8 @@ async function startServer() {
       state.frameSeq += 1;
       state.latestFrame = { seq: state.frameSeq, data: Buffer.from(buf), ts: now };
       state.updatedAt = now;
+      const b = studioBroadcasts.get(broadcastId);
+      if (b) b.lastHeartbeat = now;
       res.json({ ok: true });
     }
   );
@@ -1707,6 +1762,10 @@ async function startServer() {
           sessionId: 'audio_' + now,
           mimeType: 'image/jpeg',
           initHeader: null,
+          activeSegmentInit: null,
+          currentSegment: 0,
+          pendingNextKeyframeReset: false,
+          forceUniversal: false,
           chunks: [],
           latestSeq: -1,
           updatedAt: now,
@@ -1725,6 +1784,8 @@ async function startServer() {
         state.audioChunks.splice(0, state.audioChunks.length - 12);
       }
       state.updatedAt = now;
+      const b = studioBroadcasts.get(broadcastId);
+      if (b) b.lastHeartbeat = now;
       res.json({ ok: true });
     }
   );
@@ -1746,7 +1807,7 @@ async function startServer() {
 
     const state = studioRelayStreams.get(broadcastId);
     const now = Date.now();
-    if (!state || now - state.updatedAt > 20000) {
+    if (!state || now - state.updatedAt > 25000) {
       res.json({ active: false });
       return;
     }
@@ -1767,15 +1828,27 @@ async function startServer() {
         active: true,
         sessionId: state.sessionId,
         frameSeq: f?.seq || 0,
-        frameB64: f && now - f.ts < 8000 ? f.data.toString('base64') : null,
+        frameB64: f && now - f.ts < 10000 ? f.data.toString('base64') : null,
         audioSeq: state.audioSeq,
         audioChunks: selectedAudio.map((a) => ({ seq: a.seq, b64: a.data.toString('base64') })),
       });
       return;
     }
 
+    if (state.forceUniversal) {
+      state.universalRequestedUntil = now + 15000;
+      res.json({
+        active: true,
+        forceUniversal: true,
+        sessionId: state.sessionId,
+        latestSeq: state.latestSeq,
+        chunks: [],
+      });
+      return;
+    }
+
     const needsReset = !clientSession || clientSession !== state.sessionId || after < 0;
-    let selectedChunks: { seq: number; b64: string }[];
+    let selectedChunks: Array<{ seq: number; b64: string; initB64?: string }>;
     let sendInitB64: string | null = null;
     if (needsReset) {
       if (state.chunks.length === 0) {
@@ -1790,10 +1863,10 @@ async function startServer() {
         });
         return;
       }
-      // Prefer the most recent self-contained keyframe reset chunk, falling back to latest Cluster boundary
+      // Pick the most recent clean keyframe+Cluster boundary (prefer one with >=1 trailing chunk if available, else newest)
       let startIndex = -1;
       for (let i = state.chunks.length - 1; i >= 0; i--) {
-        if (state.chunks[i].isKeyframeReset) {
+        if (state.chunks[i].isKeyframeReset && state.chunks[i].hasCluster) {
           startIndex = i;
           if (state.chunks.length - 1 - i >= 1 || i === 0) {
             break;
@@ -1804,36 +1877,51 @@ async function startServer() {
         for (let i = state.chunks.length - 1; i >= 0; i--) {
           if (state.chunks[i].hasCluster) {
             startIndex = i;
-            if (state.chunks.length - 1 - i >= 2 || i === 0) {
+            if (state.chunks.length - 1 - i >= 1 || i === 0) {
               break;
             }
           }
         }
       }
       if (startIndex === -1) {
-        startIndex = Math.max(0, state.chunks.length - 8);
+        startIndex = Math.max(0, state.chunks.length - 6);
       }
-      const firstChunk = state.chunks[startIndex];
-      const firstHasOwnEbml = Boolean(firstChunk?.startsWithEbml);
-      sendInitB64 = !firstHasOwnEbml && state.initHeader ? state.initHeader.toString('base64') : null;
 
+      const firstChunk = state.chunks[startIndex];
+      const firstInit = firstChunk?.segmentInitHeader || state.initHeader;
+      sendInitB64 = firstInit ? firstInit.toString('base64') : null;
+
+      let prevSeg = firstChunk?.segmentId ?? 0;
       selectedChunks = state.chunks.slice(startIndex).map((c, idx) => {
         const buf =
-          idx === 0 && !c.startsWithEbml && c.hasCluster && c.clusterOffset && c.clusterOffset > 0
+          idx === 0 && c.hasCluster && c.clusterOffset && c.clusterOffset > 0
             ? c.data.subarray(c.clusterOffset)
             : c.data;
-        return {
+        const item: { seq: number; b64: string; initB64?: string } = {
           seq: c.seq,
           b64: buf.toString('base64'),
         };
+        if (idx > 0 && c.isKeyframeReset && c.segmentId !== prevSeg && c.segmentInitHeader) {
+          item.initB64 = c.segmentInitHeader.toString('base64');
+        }
+        if (typeof c.segmentId === 'number') {
+          prevSeg = c.segmentId;
+        }
+        return item;
       });
     } else {
       selectedChunks = state.chunks
         .filter((c) => c.seq > after)
-        .map((c) => ({
-          seq: c.seq,
-          b64: c.data.toString('base64'),
-        }));
+        .map((c) => {
+          const item: { seq: number; b64: string; initB64?: string } = {
+            seq: c.seq,
+            b64: c.data.toString('base64'),
+          };
+          if (c.isKeyframeReset && (c.segmentId ?? 0) > 0 && c.segmentInitHeader) {
+            item.initB64 = c.segmentInitHeader.toString('base64');
+          }
+          return item;
+        });
     }
 
     res.json({
@@ -2526,7 +2614,7 @@ async function startServer() {
       .filter((ev) => ev.status !== 'cancelled' && ev.status !== 'ended' && ev.showOnHome)
       .map((ev) => {
         const b = studioBroadcasts.get(ev.id);
-        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 45000);
         return {
           id: ev.id,
           title: ev.title,
@@ -2565,7 +2653,7 @@ async function startServer() {
     const ev = eventsMap.get(eventId);
     const b = studioBroadcasts.get(eventId);
     const now = Date.now();
-    const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+    const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 45000);
 
     if (!ev && (!b || !b.accessMode || b.accessMode === 'public')) {
       res.json({
@@ -2961,7 +3049,7 @@ async function startServer() {
     const events = Array.from(eventsMap.values())
       .map((ev) => {
         const b = studioBroadcasts.get(ev.id);
-        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 35000);
+        const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 45000);
         const evPasses = Array.from(passesMap.values()).filter((p) => p.eventId === ev.id);
         const evOrders = Array.from(ordersMap.values()).filter((o) => o.eventId === ev.id);
         const approvedOrders = evOrders.filter((o) => o.status === 'approved');

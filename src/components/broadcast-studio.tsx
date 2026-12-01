@@ -96,7 +96,7 @@ export default function BroadcastStudio() {
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const peerConnectionsRef = useRef<Map<string, { pc: RTCPeerConnection; unsubCandidates?: () => void; candInterval?: any; addCandidateDirect?: (c: any) => void }>>(new Map());
-  const peerJsCallsRef = useRef<Map<string, { call: MediaConnection; conn?: DataConnection }>>(new Map());
+  const peerJsCallsRef = useRef<Map<string, { call: MediaConnection; conn?: DataConnection; createdAt: number }>>(new Map());
   const processingViewersRef = useRef<Set<string>>(new Set());
   const pendingPeerCallsRef = useRef<Set<string>>(new Set());
   const sessionPeerRef = useRef<Peer | null>(null);
@@ -106,6 +106,8 @@ export default function BroadcastStudio() {
   const relayRecorderRef = useRef<MediaRecorder | null>(null);
   const relayNeedsUniversalRef = useRef<number>(0);
   const relayBroadcastIdRef = useRef<string | null>(null);
+  const isPushingFrameRef = useRef<boolean>(false);
+  const isPushingAudioRef = useRef<boolean>(false);
   const hostSecretRef = useRef<string | undefined>(undefined);
   const accessModeRef = useRef<'public' | 'private_free' | 'paid'>('public');
 
@@ -299,31 +301,55 @@ export default function BroadcastStudio() {
   };
 
   const captureAndPushSnapshot = (targetBroadcastId: string) => {
+    if (isPushingFrameRef.current || relayBroadcastIdRef.current !== targetBroadcastId) return;
     const videoEl = videoRef.current;
-    if (!videoEl || !videoEl.videoWidth) return;
     try {
       const canvas = document.createElement('canvas');
       canvas.width = 640;
       canvas.height = 360;
       const ctx = canvas.getContext('2d');
-      if (ctx) {
+      if (!ctx) return;
+      if (videoEl && videoEl.videoWidth > 0 && cameraEnabled) {
         ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob(
-          (blob) => {
-            if (blob && relayBroadcastIdRef.current === targetBroadcastId) {
-              pushRelayFrame(targetBroadcastId, blob, getSyncHostAuth());
-            }
-          },
-          'image/jpeg',
-          0.72
-        );
+      } else {
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#e50914';
+        ctx.font = 'bold 20px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('EN VIVO · STREAMFLIX STUDIO', canvas.width / 2, canvas.height / 2 - 10);
+        ctx.fillStyle = '#a1a1aa';
+        ctx.font = '14px sans-serif';
+        ctx.fillText('Audio en directo (cámara en pausa)', canvas.width / 2, canvas.height / 2 + 20);
       }
-    } catch {}
+      isPushingFrameRef.current = true;
+      canvas.toBlob(
+        (blob) => {
+          if (blob && relayBroadcastIdRef.current === targetBroadcastId) {
+            pushRelayFrame(targetBroadcastId, blob, getSyncHostAuth()).finally(() => {
+              isPushingFrameRef.current = false;
+            });
+          } else {
+            isPushingFrameRef.current = false;
+          }
+        },
+        'image/jpeg',
+        0.74
+      );
+    } catch {
+      isPushingFrameRef.current = false;
+    }
   };
 
   const startRelayRecorder = (targetBroadcastId: string, mediaStream: MediaStream) => {
     stopRelayRecorder();
-    if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') return;
+    if (typeof window === 'undefined') return;
+    if (typeof MediaRecorder === 'undefined') {
+      // Devices without MediaRecorder fall back immediately to universal frames+audio
+      relayNeedsUniversalRef.current = Date.now() + 30000;
+      captureAndPushSnapshot(targetBroadcastId);
+      return;
+    }
     if (!mediaStream || mediaStream.getTracks().length === 0) return;
 
     const hasVideo = mediaStream.getVideoTracks().length > 0;
@@ -356,7 +382,47 @@ export default function BroadcastStudio() {
 
     const sessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     let seq = 0;
+    let segmentId = 0;
     let initialFrameSent = false;
+    let chunkQueueChain = Promise.resolve();
+    let queuedCount = 0;
+
+    const enqueueChunkUpload = (
+      currentSeq: number,
+      currentSegment: number,
+      actualMime: string,
+      blob: Blob,
+      isKeyframe: boolean
+    ) => {
+      // Cap backlog on very slow connections without dropping keyframe segment boundaries
+      if (queuedCount > 8 && !isKeyframe) return;
+      queuedCount += 1;
+      chunkQueueChain = chunkQueueChain
+        .then(async () => {
+          if (relayBroadcastIdRef.current !== targetBroadcastId) return;
+          const res = await pushRelayChunk(
+            targetBroadcastId,
+            sessionId,
+            currentSeq,
+            actualMime,
+            blob,
+            isKeyframe,
+            getSyncHostAuth(),
+            currentSegment
+          );
+          if (res?.needsUniversalFallback || res?.forceUniversal) {
+            const wasActive = Date.now() < relayNeedsUniversalRef.current;
+            relayNeedsUniversalRef.current = Date.now() + 20000;
+            if (!wasActive) {
+              captureAndPushSnapshot(targetBroadcastId);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          queuedCount = Math.max(0, queuedCount - 1);
+        });
+    };
 
     const spawnRecorder = () => {
       if (relayBroadcastIdRef.current !== targetBroadcastId) return;
@@ -374,6 +440,7 @@ export default function BroadcastStudio() {
           recorder = new MediaRecorder(mediaStream);
         }
         const actualMime = recorder.mimeType || mimeType || 'video/webm';
+        const thisSegment = segmentId;
         relayRecorderRef.current = recorder;
 
         let isFirstChunkOfThisRecorder = true;
@@ -385,60 +452,53 @@ export default function BroadcastStudio() {
           const isKeyframe = isFirstChunkOfThisRecorder;
           isFirstChunkOfThisRecorder = false;
 
-          pushRelayChunk(
-            targetBroadcastId,
-            sessionId,
-            currentSeq,
-            actualMime,
-            ev.data,
-            isKeyframe,
-            getSyncHostAuth()
-          ).then((res) => {
-            if (res?.needsUniversalFallback) {
-              const wasActive = Date.now() < relayNeedsUniversalRef.current;
-              relayNeedsUniversalRef.current = Date.now() + 15000;
-              if (!wasActive) {
-                captureAndPushSnapshot(targetBroadcastId);
-              }
-            }
-          });
+          enqueueChunkUpload(currentSeq, thisSegment, actualMime, ev.data, isKeyframe);
         };
 
-        recorder.start(450);
+        recorder.start(400);
         if (!initialFrameSent) {
           initialFrameSent = true;
-          // Push an initial snapshot frame right away so mobile viewers have instant video even before chunks
+          // Push an initial snapshot frame right away so mobile/Safari viewers have instant video
           setTimeout(() => {
             if (relayBroadcastIdRef.current === targetBroadcastId) {
               captureAndPushSnapshot(targetBroadcastId);
             }
-          }, 300);
+          }, 200);
         }
-      } catch {}
+      } catch {
+        relayNeedsUniversalRef.current = Date.now() + 25000;
+        captureAndPushSnapshot(targetBroadcastId);
+      }
     };
 
     spawnRecorder();
 
-    // Every 6s cleanly flush current MediaRecorder and start a fresh one so late joiners get an immediate keyframe without corrupting WebM block boundaries
+    // Every 8s flush current MediaRecorder cleanly and wait for its final chunk enqueue before spawning next segment
     relayRotationTimerRef.current = setInterval(() => {
       if (relayBroadcastIdRef.current !== targetBroadcastId) return;
       if (mediaStream.getTracks().every((t) => t.readyState === 'ended')) return;
       const cur = relayRecorderRef.current;
       if (!cur || cur.state === 'inactive') {
+        segmentId += 1;
         spawnRecorder();
         return;
       }
       cur.onstop = () => {
-        if (relayBroadcastIdRef.current === targetBroadcastId) {
-          spawnRecorder();
-        }
+        // Yield a microtask so cur's final ondataavailable fires and enters chunkQueueChain first
+        setTimeout(() => {
+          if (relayBroadcastIdRef.current === targetBroadcastId) {
+            segmentId += 1;
+            spawnRecorder();
+          }
+        }, 30);
       };
       try {
         cur.stop();
       } catch {
+        segmentId += 1;
         spawnRecorder();
       }
-    }, 6000);
+    }, 8000);
   };
 
   const syncTracksToActivePeers = async (mediaStream: MediaStream) => {
@@ -553,73 +613,7 @@ export default function BroadcastStudio() {
       setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
 
       // Setup audio analyzer for VU meter + on-demand universal WAV relay audio
-      try {
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (AudioContextClass && mediaStream.getAudioTracks().length > 0) {
-          const audioCtx = new AudioContextClass();
-          audioContextRef.current = audioCtx;
-          if (audioCtx.state === 'suspended') {
-            audioCtx.resume().catch(() => {});
-          }
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          analyserRef.current = analyser;
-
-          const source = audioCtx.createMediaStreamSource(mediaStream);
-          source.connect(analyser);
-
-          // Lightweight WAV relay capture (only encodes/sends when a universal-mode viewer needs audio)
-          try {
-            const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-            const silentGain = audioCtx.createGain();
-            silentGain.gain.value = 0;
-            const stride = Math.max(1, Math.round(audioCtx.sampleRate / 16000));
-            const outRate = Math.round(audioCtx.sampleRate / stride);
-            const targetSamples = Math.round(outRate * 0.42);
-            let sampleQueue: number[] = [];
-
-            processor.onaudioprocess = (ev) => {
-              const targetId = relayBroadcastIdRef.current;
-              if (!targetId || Date.now() > relayNeedsUniversalRef.current) {
-                sampleQueue = [];
-                return;
-              }
-              const track = streamRef.current?.getAudioTracks()[0];
-              if (!track || !track.enabled) return;
-
-              const input = ev.inputBuffer.getChannelData(0);
-              for (let i = 0; i < input.length; i += stride) {
-                const s = Math.max(-1, Math.min(1, input[i]));
-                sampleQueue.push(s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff));
-              }
-              if (sampleQueue.length >= targetSamples) {
-                const pcm = new Int16Array(sampleQueue.splice(0, targetSamples));
-                const wavBuf = encodeWavMono16(pcm, outRate);
-                pushRelayAudio(targetId, new Blob([wavBuf], { type: 'audio/wav' }), getSyncHostAuth());
-              }
-            };
-
-            source.connect(processor);
-            processor.connect(silentGain);
-            silentGain.connect(audioCtx.destination);
-            audioProcessorRef.current = processor;
-          } catch {}
-
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-          const updateAudioLevel = () => {
-            if (!analyserRef.current) return;
-            analyserRef.current.getByteFrequencyData(dataArray);
-            let sum = 0;
-            for (let i = 0; i < dataArray.length; i++) {
-              sum += dataArray[i];
-            }
-            const avg = sum / dataArray.length;
-            setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
-            animFrameRef.current = requestAnimationFrame(updateAudioLevel);
-          };
-          updateAudioLevel();
-        }
-      } catch {}
+      setupAudioCapture(mediaStream);
 
       return mediaStream;
     } catch (err: any) {
@@ -630,6 +624,93 @@ export default function BroadcastStudio() {
       setIsMediaReady(false);
       return null;
     }
+  };
+
+  const setupAudioCapture = (mediaStream: MediaStream) => {
+    try {
+      if (audioProcessorRef.current) {
+        try { audioProcessorRef.current.disconnect(); } catch {}
+        audioProcessorRef.current.onaudioprocess = null;
+        audioProcessorRef.current = null;
+      }
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
+      }
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (AudioContextClass && mediaStream.getAudioTracks().length > 0) {
+        const audioCtx = new AudioContextClass();
+        audioContextRef.current = audioCtx;
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 64;
+        analyserRef.current = analyser;
+
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        source.connect(analyser);
+
+        try {
+          const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+          const silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+          const stride = Math.max(1, Math.round(audioCtx.sampleRate / 16000));
+          const outRate = Math.round(audioCtx.sampleRate / stride);
+          const targetSamples = Math.round(outRate * 0.42);
+          let sampleQueue: number[] = [];
+
+          processor.onaudioprocess = (ev) => {
+            const targetId = relayBroadcastIdRef.current;
+            if (!targetId || Date.now() > relayNeedsUniversalRef.current) {
+              sampleQueue = [];
+              return;
+            }
+            const track = streamRef.current?.getAudioTracks()[0];
+            if (!track || !track.enabled) return;
+
+            const input = ev.inputBuffer.getChannelData(0);
+            for (let i = 0; i < input.length; i += stride) {
+              const s = Math.max(-1, Math.min(1, input[i]));
+              sampleQueue.push(s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff));
+            }
+            if (sampleQueue.length >= targetSamples && !isPushingAudioRef.current) {
+              const pcm = new Int16Array(sampleQueue.splice(0, targetSamples));
+              const wavBuf = encodeWavMono16(pcm, outRate);
+              isPushingAudioRef.current = true;
+              pushRelayAudio(targetId, new Blob([wavBuf], { type: 'audio/wav' }), getSyncHostAuth()).finally(() => {
+                isPushingAudioRef.current = false;
+              });
+            } else if (sampleQueue.length > targetSamples * 3) {
+              sampleQueue.splice(0, sampleQueue.length - targetSamples);
+            }
+          };
+
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+          audioProcessorRef.current = processor;
+        } catch {}
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        const updateAudioLevel = () => {
+          if (!analyserRef.current) return;
+          analyserRef.current.getByteFrequencyData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            sum += dataArray[i];
+          }
+          const avg = sum / dataArray.length;
+          setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
+          animFrameRef.current = requestAnimationFrame(updateAudioLevel);
+        };
+        updateAudioLevel();
+      }
+    } catch {}
   };
 
   // Switch to Screen Share
@@ -667,6 +748,7 @@ export default function BroadcastStudio() {
       setIsScreenSharing(true);
       setCameraEnabled(true);
 
+      setupAudioCapture(newStream);
       await syncTracksToActivePeers(newStream);
 
       displayStream.getVideoTracks()[0].onended = () => {
@@ -938,7 +1020,7 @@ export default function BroadcastStudio() {
   useEffect(() => {
     if (!isBroadcasting || !broadcastId) return;
     const interval = setInterval(async () => {
-      const serverCount = await sendStudioHeartbeat(
+      const hb = await sendStudioHeartbeat(
         broadcastId,
         {
           title: formData.title.trim() || 'Transmisión en Vivo desde el Estudio',
@@ -950,8 +1032,15 @@ export default function BroadcastStudio() {
         },
         getSyncHostAuth()
       );
+      if (hb.needsUniversalFallback) {
+        const wasActive = Date.now() < relayNeedsUniversalRef.current;
+        relayNeedsUniversalRef.current = Date.now() + 20000;
+        if (!wasActive) {
+          captureAndPushSnapshot(broadcastId);
+        }
+      }
       const activePeers = peerConnectionsRef.current.size + peerJsCallsRef.current.size;
-      const totalViewers = Math.max(1, activePeers, serverCount);
+      const totalViewers = Math.max(1, activePeers, hb.viewersCount);
       setLiveViewers(totalViewers);
       if (accessModeRef.current === 'public') {
         try {
@@ -982,18 +1071,48 @@ export default function BroadcastStudio() {
       } catch {}
     }
 
-    // --- ENGINE 1: PEERJS CLOUD HOST (works across ais-dev <-> ais-pre & any PCs) ---
+    // --- ENGINE 1: PEERJS CLOUD HOST (works across PCs/origins; verifies passes for private/paid events) ---
+    const verifyPrivatePeerAccess = async (msg: any): Promise<boolean> => {
+      if (accessModeRef.current === 'public') return true;
+      try {
+        const qs = new URLSearchParams({
+          eventId: broadcastId,
+          viewerId: typeof msg?.viewerId === 'string' ? msg.viewerId : '',
+        });
+        if (typeof msg?.accessPass === 'string' && msg.accessPass.trim()) {
+          qs.set('pass', msg.accessPass.trim().toUpperCase());
+        }
+        const headers: Record<string, string> = {};
+        if (typeof msg?.idToken === 'string' && msg.idToken.trim()) {
+          headers['Authorization'] = `Bearer ${msg.idToken.trim()}`;
+        }
+        const res = await fetch(`/api/events/access-status?${qs.toString()}`, {
+          cache: 'no-store',
+          headers,
+        });
+        if (!res.ok) return false;
+        const data = await res.json();
+        return Boolean(data && !data.locked);
+      } catch {
+        return false;
+      }
+    };
+
     const attachPeerHandlers = (peer: Peer) => {
       peer.on('connection', (conn) => {
-        if (isCancelled || accessModeRef.current !== 'public') {
+        if (isCancelled) {
           conn.close();
           return;
         }
 
         const serveViewer = () => {
-          if (isCancelled || accessModeRef.current !== 'public' || !streamRef.current) return;
+          if (isCancelled || !streamRef.current) return;
           const existing = peerJsCallsRef.current.get(conn.peer);
           if (existing) {
+            if (Date.now() - existing.createdAt < 4000) {
+              // Call already dialing/establishing for this peer; avoid tearing it down mid-ICE
+              return;
+            }
             try { existing.call.close(); } catch {}
             peerJsCallsRef.current.delete(conn.peer);
           }
@@ -1002,7 +1121,7 @@ export default function BroadcastStudio() {
             const call = peer.call(conn.peer, streamRef.current);
             if (!call) return;
 
-            peerJsCallsRef.current.set(conn.peer, { call, conn });
+            peerJsCallsRef.current.set(conn.peer, { call, conn, createdAt: Date.now() });
             updateLiveViewerCount();
 
             const cleanupCall = () => {
@@ -1018,7 +1137,7 @@ export default function BroadcastStudio() {
 
             // Monitor underlying RTCPeerConnection state
             const checkPcTimer = setInterval(() => {
-              if (isCancelled || !peerJsCallsRef.current.has(conn.peer)) {
+              if (isCancelled || peerJsCallsRef.current.get(conn.peer)?.call !== call) {
                 clearInterval(checkPcTimer);
                 return;
               }
@@ -1033,10 +1152,19 @@ export default function BroadcastStudio() {
           }
         };
 
-        conn.on('data', (msg: any) => {
+        conn.on('data', async (msg: any) => {
           if (isCancelled) return;
           if (msg && msg.type === 'watch_request') {
-            serveViewer();
+            if (accessModeRef.current === 'public') {
+              serveViewer();
+            } else {
+              const ok = await verifyPrivatePeerAccess(msg);
+              if (ok && !isCancelled) {
+                serveViewer();
+              } else {
+                try { conn.close(); } catch {}
+              }
+            }
           }
         });
 
@@ -1069,15 +1197,19 @@ export default function BroadcastStudio() {
         }
         try {
           incomingCall.answer(streamRef.current);
-          peerJsCallsRef.current.set(incomingCall.peer, { call: incomingCall });
+          peerJsCallsRef.current.set(incomingCall.peer, { call: incomingCall, createdAt: Date.now() });
           updateLiveViewerCount();
           incomingCall.on('close', () => {
-            peerJsCallsRef.current.delete(incomingCall.peer);
-            updateLiveViewerCount();
+            if (peerJsCallsRef.current.get(incomingCall.peer)?.call === incomingCall) {
+              peerJsCallsRef.current.delete(incomingCall.peer);
+              updateLiveViewerCount();
+            }
           });
           incomingCall.on('error', () => {
-            peerJsCallsRef.current.delete(incomingCall.peer);
-            updateLiveViewerCount();
+            if (peerJsCallsRef.current.get(incomingCall.peer)?.call === incomingCall) {
+              peerJsCallsRef.current.delete(incomingCall.peer);
+              updateLiveViewerCount();
+            }
           });
         } catch {}
       });
@@ -1088,20 +1220,25 @@ export default function BroadcastStudio() {
         if (viewerPeerId) pendingPeerCallsRef.current.add(viewerPeerId);
         return;
       }
-      if (peerJsCallsRef.current.has(viewerPeerId)) return;
+      const existing = peerJsCallsRef.current.get(viewerPeerId);
+      if (existing) return;
       pendingPeerCallsRef.current.delete(viewerPeerId);
       try {
         const call = sessionPeerRef.current.call(viewerPeerId, streamRef.current);
         if (call) {
-          peerJsCallsRef.current.set(viewerPeerId, { call });
+          peerJsCallsRef.current.set(viewerPeerId, { call, createdAt: Date.now() });
           updateLiveViewerCount();
           call.on('close', () => {
-            peerJsCallsRef.current.delete(viewerPeerId);
-            updateLiveViewerCount();
+            if (peerJsCallsRef.current.get(viewerPeerId)?.call === call) {
+              peerJsCallsRef.current.delete(viewerPeerId);
+              updateLiveViewerCount();
+            }
           });
           call.on('error', () => {
-            peerJsCallsRef.current.delete(viewerPeerId);
-            updateLiveViewerCount();
+            if (peerJsCallsRef.current.get(viewerPeerId)?.call === call) {
+              peerJsCallsRef.current.delete(viewerPeerId);
+              updateLiveViewerCount();
+            }
           });
         }
       } catch {}
@@ -2132,12 +2269,22 @@ export default function BroadcastStudio() {
                           : privateSharePass
                             ? `?pass=${encodeURIComponent(privateSharePass)}`
                             : '';
-                      const shareUrl =
-                        typeof window !== 'undefined' && broadcastId
-                          ? `${window.location.origin}/stream/${broadcastId}${hpParam}`
-                          : '';
                       const isPrivateDev =
                         typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+                      const publicOrigin =
+                        typeof window !== 'undefined'
+                          ? isPrivateDev
+                            ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+                            : window.location.origin
+                          : '';
+                      const publicBroadcastUrl =
+                        typeof window !== 'undefined' && isPrivateDev
+                          ? `${publicOrigin}${window.location.pathname}${window.location.search}`
+                          : '';
+                      const shareUrl =
+                        publicOrigin && broadcastId
+                          ? `${publicOrigin}/stream/${broadcastId}${hpParam}`
+                          : '';
                       return (
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 block">
@@ -2148,9 +2295,21 @@ export default function BroadcastStudio() {
                                 : 'Enlace para compartir con espectadores (otra PC / celular):'}
                           </span>
                           {isPrivateDev && (
-                            <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 leading-relaxed">
-                              Estás en el editor privado (<code>ais-dev</code>). Para que un celular u otra PC externa pueda ver el vivo, abre <strong>/broadcast</strong> desde tu dominio público publicado.
-                            </p>
+                            <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2.5 leading-relaxed space-y-2">
+                              <p>
+                                Estás en el editor privado (<code>ais-dev</code>). Para que celulares y otras PCs vean sin restricciones, abre el Estudio en el enlace público antes de transmitir:
+                              </p>
+                              {publicBroadcastUrl && (
+                                <a
+                                  href={publicBroadcastUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-bold text-[11px]"
+                                >
+                                  Abrir Estudio en URL Pública
+                                </a>
+                              )}
+                            </div>
                           )}
                           <div className="flex items-center gap-2">
                             <input
