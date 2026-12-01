@@ -167,6 +167,28 @@ export function HomeContent() {
     return ordered;
   }, [streams]);
 
+  const specialEvents = useMemo(() => {
+    const byId = new Map<string, Stream>();
+    for (const ev of promotedEvents) {
+      if (ev?.id && !String(ev.id).startsWith('studio_priv_')) {
+        byId.set(ev.id, enrichStream(ev));
+      }
+    }
+    for (const s of streams) {
+      if (
+        s?.id &&
+        (s.accessMode === 'paid' || s.accessMode === 'private_free') &&
+        s.showOnHome !== false &&
+        s.status !== 'rejected' &&
+        !String(s.id).startsWith('studio_priv_') &&
+        !byId.has(s.id)
+      ) {
+        byId.set(s.id, s);
+      }
+    }
+    return Array.from(byId.values());
+  }, [promotedEvents, streams]);
+
   const uncategorizedStreams = useMemo(() => {
     return streams.filter((s) => !s.category);
   }, [streams]);
@@ -207,7 +229,7 @@ export function HomeContent() {
       <AppHeader searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
 
       <main className={cn('flex-1 pb-24', showHero ? '' : 'pt-20 lg:pt-24')}>
-        {showHero && <HeroBanner streams={streams} promotedEvents={promotedEvents} />}
+        {showHero && <HeroBanner streams={streams} promotedEvents={specialEvents} />}
 
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-10 mt-8 space-y-12">
           {/* Barra de filtros por categoría */}
@@ -279,7 +301,7 @@ export function HomeContent() {
           ) : (
             <>
               {/* Eventos Especiales / Pago Por Ver */}
-              {promotedEvents.length > 0 && (
+              {specialEvents.length > 0 && (
                 <section className="space-y-4">
                   <div className="flex items-center justify-between">
                     <div className="space-y-0.5">
@@ -292,7 +314,7 @@ export function HomeContent() {
                     </div>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
-                    {promotedEvents.map((ev) => (
+                    {specialEvents.map((ev) => (
                       <StreamCard key={ev.id} stream={ev} />
                     ))}
                   </div>

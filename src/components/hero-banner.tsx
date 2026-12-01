@@ -121,10 +121,17 @@ export default function HeroBanner({
   const slides: HeroSlide[] = useMemo(() => {
     const eventById = new Map<string, Stream>();
     for (const ev of promotedEvents) {
-      if (ev?.id) eventById.set(ev.id, ev);
+      if (ev?.id && !String(ev.id).startsWith('studio_priv_')) eventById.set(ev.id, ev);
     }
     for (const s of streams) {
-      if (s?.id && (s.accessMode === 'paid' || s.accessMode === 'private_free') && !eventById.has(s.id)) {
+      if (
+        s?.id &&
+        (s.accessMode === 'paid' || s.accessMode === 'private_free') &&
+        s.showOnHome !== false &&
+        s.status !== 'rejected' &&
+        !String(s.id).startsWith('studio_priv_') &&
+        !eventById.has(s.id)
+      ) {
         eventById.set(s.id, s);
       }
     }
@@ -285,6 +292,17 @@ export default function HeroBanner({
   }, [streams, promotedEvents]);
 
   const totalSlides = slides.length;
+  const promotedSlidesCount = useMemo(
+    () => slides.filter((s) => s.kind === 'paid_event' || s.kind === 'private_event').length,
+    [slides]
+  );
+
+  useEffect(() => {
+    if (promotedSlidesCount > 0) {
+      setActiveIndex(0);
+    }
+  }, [promotedSlidesCount]);
+
   const safeIndex = activeIndex >= totalSlides ? 0 : activeIndex;
   const currentSlide = slides[safeIndex];
 
@@ -327,6 +345,11 @@ export default function HeroBanner({
               <img
                 src={slide.imageUrl}
                 alt={typeof slide.title === 'string' ? slide.title : slide.category}
+                onError={(e) => {
+                  if (!e.currentTarget.src.endsWith('/studio-streamflix-hero.jpg')) {
+                    e.currentTarget.src = '/studio-streamflix-hero.jpg';
+                  }
+                }}
                 className={cn(
                   'w-full h-full object-cover opacity-100 brightness-110 contrast-110 saturate-105',
                   slide.imagePosition || 'object-center'

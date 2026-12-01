@@ -825,6 +825,7 @@ interface LiveEventItem {
   scheduledAt: string;
   showOnHome: boolean;
   status: 'scheduled' | 'live' | 'ended' | 'cancelled';
+  endedByAdmin?: boolean;
   ephemeralStudio?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -921,6 +922,103 @@ function scheduleEventsSave() {
 }
 
 loadEventsFromDisk();
+
+const FIRESTORE_PROJECT_ID = 'streamflix-backup2-62066-60e39';
+let lastFirestoreHydrateAt = 0;
+
+function decodeFirestoreField(field: any): any {
+  if (!field || typeof field !== 'object') return undefined;
+  if ('stringValue' in field) return String(field.stringValue);
+  if ('booleanValue' in field) return Boolean(field.booleanValue);
+  if ('integerValue' in field) return Number(field.integerValue);
+  if ('doubleValue' in field) return Number(field.doubleValue);
+  if ('timestampValue' in field) return String(field.timestampValue);
+  return undefined;
+}
+
+function liveEventFromFirestoreDoc(docObj: any): LiveEventItem | null {
+  const fields = docObj?.fields;
+  if (!fields || typeof fields !== 'object') return null;
+  const docName = String(docObj?.name || '');
+  const idFromName = docName.includes('/') ? docName.split('/').pop() || '' : '';
+  const id = String(decodeFirestoreField(fields.id) || idFromName).trim();
+  if (!id.startsWith('evt_')) return null;
+
+  const accessModeRaw = decodeFirestoreField(fields.accessMode);
+  const accessMode: EventAccessMode = accessModeRaw === 'private_free' ? 'private_free' : 'paid';
+  const priceArs = Number(decodeFirestoreField(fields.priceArs) || 0);
+  const showOnHomeRaw = decodeFirestoreField(fields.showOnHome);
+  const evStatusRaw = decodeFirestoreField(fields.eventStatus) || decodeFirestoreField(fields.status);
+  const status: LiveEventItem['status'] =
+    evStatusRaw === 'live' || evStatusRaw === 'ended' || evStatusRaw === 'cancelled'
+      ? evStatusRaw
+      : 'scheduled';
+
+  return {
+    id,
+    title: String(decodeFirestoreField(fields.title) || 'Evento Exclusivo'),
+    streamer: String(decodeFirestoreField(fields.streamer) || 'StreamFLIX Eventos'),
+    category: String(decodeFirestoreField(fields.category) || 'Streaming'),
+    description: String(decodeFirestoreField(fields.description) || ''),
+    thumbnailUrl: String(decodeFirestoreField(fields.thumbnailUrl) || '/studio-streamflix-hero.jpg'),
+    accessMode,
+    priceArs: accessMode === 'paid' && Number.isFinite(priceArs) ? priceArs : 0,
+    scheduledAt: String(decodeFirestoreField(fields.scheduledAt) || new Date().toISOString()),
+    showOnHome: typeof showOnHomeRaw === 'boolean' ? showOnHomeRaw : true,
+    status,
+    endedByAdmin: Boolean(decodeFirestoreField(fields.endedByAdmin)),
+    createdAt: Number(decodeFirestoreField(fields.createdAtMs) || Date.now()),
+    updatedAt: Number(decodeFirestoreField(fields.updatedAtMs) || Date.now()),
+  };
+}
+
+async function hydrateEventsFromFirestore(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastFirestoreHydrateAt < 12000) return;
+  lastFirestoreHydrateAt = now;
+  try {
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/streams?pageSize=200`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (!res.ok) return;
+    const json = (await res.json()) as any;
+    const docs = Array.isArray(json?.documents) ? json.documents : [];
+    let changed = false;
+    for (const d of docs) {
+      const parsed = liveEventFromFirestoreDoc(d);
+      if (!parsed) continue;
+      if (!eventsMap.has(parsed.id)) {
+        eventsMap.set(parsed.id, parsed);
+        changed = true;
+      }
+    }
+    if (changed) scheduleEventsSave();
+  } catch {}
+}
+
+async function hydrateSingleEventFromFirestore(eventId: string): Promise<LiveEventItem | undefined> {
+  const existing = eventsMap.get(eventId);
+  if (existing) return existing;
+  if (!eventId.startsWith('evt_')) return undefined;
+  try {
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/streams/${encodeURIComponent(eventId)}`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!res.ok) return undefined;
+    const docObj = await res.json();
+    const parsed = liveEventFromFirestoreDoc(docObj);
+    if (parsed) {
+      eventsMap.set(parsed.id, parsed);
+      scheduleEventsSave();
+      return parsed;
+    }
+  } catch {}
+  return undefined;
+}
+
+hydrateEventsFromFirestore(true).catch(() => {});
 
 function readFirebaseWebApiKey(): string {
   const fromEnv = (process.env.FIREBASE_WEB_API_KEY || '').trim();
@@ -1313,7 +1411,9 @@ async function startServer() {
 
     const requestedId =
       typeof body.id === 'string' && body.id.trim() ? body.id.trim().slice(0, 120) : '';
-    const existingEvent = requestedId ? eventsMap.get(requestedId) : undefined;
+    const existingEvent = requestedId
+      ? eventsMap.get(requestedId) || (await hydrateSingleEventFromFirestore(requestedId))
+      : undefined;
 
     if (existingEvent || requestedId.startsWith('evt_') || requestedAccessMode === 'paid') {
       const adminCheck = await verifyAdminRequest(req);
@@ -1478,10 +1578,16 @@ async function startServer() {
       studioViewerSessions.delete(broadcastId);
       studioRelayStreams.delete(broadcastId);
       const ev = eventsMap.get(broadcastId);
-      if (ev && ev.status === 'live') {
-        ev.status = 'ended';
-        ev.updatedAt = Date.now();
-        scheduleEventsSave();
+      if (ev) {
+        if (ev.ephemeralStudio) {
+          eventsMap.delete(broadcastId);
+          scheduleEventsSave();
+        } else if (ev.status === 'live') {
+          // Keep scheduled/paid event visible on home & carousel when a test/session broadcast stops
+          ev.status = 'scheduled';
+          ev.updatedAt = Date.now();
+          scheduleEventsSave();
+        }
       }
     }
     res.json({ success: true });
@@ -2607,11 +2713,18 @@ async function startServer() {
   // Public Events Discovery, Paywall Status, Pass Validation & Recovery
   // -------------------------------------------------------------------------
 
-  app.get('/api/events/public', (_req, res) => {
+  app.get('/api/events/public', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    await hydrateEventsFromFirestore(false);
     const now = Date.now();
     const list = Array.from(eventsMap.values())
-      .filter((ev) => ev.status !== 'cancelled' && ev.status !== 'ended' && ev.showOnHome)
+      .filter(
+        (ev) =>
+          !ev.ephemeralStudio &&
+          ev.showOnHome &&
+          ev.status !== 'cancelled' &&
+          !(ev.status === 'ended' && ev.endedByAdmin)
+      )
       .map((ev) => {
         const b = studioBroadcasts.get(ev.id);
         const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 45000);
@@ -2627,7 +2740,7 @@ async function startServer() {
           priceArs: ev.priceArs,
           scheduledAt: ev.scheduledAt,
           showOnHome: ev.showOnHome,
-          eventStatus: isLiveNow ? 'live' : ev.status,
+          eventStatus: isLiveNow ? 'live' : ev.status === 'ended' && !ev.endedByAdmin ? 'scheduled' : ev.status,
           platform: 'WebRTC',
           isWebRTC: true,
           broadcastType: 'studio_webrtc',
@@ -2650,7 +2763,7 @@ async function startServer() {
       return;
     }
 
-    const ev = eventsMap.get(eventId);
+    const ev = eventsMap.get(eventId) || (await hydrateSingleEventFromFirestore(eventId));
     const b = studioBroadcasts.get(eventId);
     const now = Date.now();
     const isLiveNow = Boolean(b && now - b.lastHeartbeat <= 45000);
@@ -2719,6 +2832,8 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Ingresa un código de acceso válido.' });
       return;
     }
+
+    await hydrateSingleEventFromFirestore(eventId);
 
     const access = await checkStreamOrEventAccess(eventId, req, {
       passCodeOverride: code,
@@ -2806,12 +2921,12 @@ async function startServer() {
     const buyerName = typeof body.buyerName === 'string' ? body.buyerName.trim().slice(0, 80) : '';
     const buyerEmail = typeof body.buyerEmail === 'string' ? body.buyerEmail.trim().toLowerCase().slice(0, 120) : '';
 
-    const ev = eventsMap.get(eventId);
+    const ev = eventsMap.get(eventId) || (await hydrateSingleEventFromFirestore(eventId));
     if (!ev || ev.accessMode !== 'paid' || !Number.isFinite(ev.priceArs) || ev.priceArs <= 0) {
       res.status(404).json({ ok: false, error: 'Evento pago no encontrado o sin importe válido.' });
       return;
     }
-    if (ev.status === 'cancelled' || ev.status === 'ended') {
+    if (ev.status === 'cancelled' || (ev.status === 'ended' && ev.endedByAdmin)) {
       res.status(400).json({ ok: false, error: 'Este evento ya finalizó o fue cancelado.' });
       return;
     }
@@ -3045,6 +3160,7 @@ async function startServer() {
       return;
     }
 
+    await hydrateEventsFromFirestore(false);
     const now = Date.now();
     const events = Array.from(eventsMap.values())
       .map((ev) => {
@@ -3148,21 +3264,77 @@ async function startServer() {
       res.status(admin.status).json({ error: admin.error });
       return;
     }
-    const ev = eventsMap.get(String(req.params.id || ''));
+    const id = String(req.params.id || '');
+    const ev = eventsMap.get(id) || (await hydrateSingleEventFromFirestore(id));
     if (!ev) {
       res.status(404).json({ error: 'Evento no encontrado.' });
       return;
     }
     const body = req.body || {};
+
+    if (typeof body.title === 'string') {
+      const t = body.title.trim().slice(0, 140);
+      if (!t) {
+        res.status(400).json({ error: 'El título no puede estar vacío.' });
+        return;
+      }
+      ev.title = t;
+    }
+    if (typeof body.streamer === 'string') {
+      const s = body.streamer.trim().slice(0, 100);
+      if (!s) {
+        res.status(400).json({ error: 'El canal/organizador no puede estar vacío.' });
+        return;
+      }
+      ev.streamer = s;
+    }
+    if (typeof body.category === 'string' && body.category.trim()) {
+      ev.category = body.category.trim().slice(0, 60);
+    }
+    if (typeof body.description === 'string') {
+      ev.description = body.description.trim().slice(0, 600);
+    }
+    if (body.accessMode === 'paid' || body.accessMode === 'private_free') {
+      ev.accessMode = body.accessMode;
+      if (ev.accessMode === 'private_free') {
+        ev.priceArs = 0;
+      }
+    }
+    if (body.priceArs !== undefined && ev.accessMode === 'paid') {
+      const parsedPrice = Number(body.priceArs);
+      if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+        res.status(400).json({ error: 'Indica un importe en pesos (ARS) mayor a 0.' });
+        return;
+      }
+      ev.priceArs = Math.round(parsedPrice * 100) / 100;
+    }
+    if (typeof body.scheduledAt === 'string' && body.scheduledAt.trim()) {
+      const parsedDate = new Date(body.scheduledAt.trim());
+      if (Number.isNaN(parsedDate.getTime())) {
+        res.status(400).json({ error: 'Fecha y hora del evento inválidas.' });
+        return;
+      }
+      ev.scheduledAt = parsedDate.toISOString();
+    }
+    if (typeof body.thumbnailUrl === 'string') {
+      ev.thumbnailUrl = sanitizeImageInput(body.thumbnailUrl);
+    }
     if (typeof body.showOnHome === 'boolean') ev.showOnHome = body.showOnHome;
     if (body.status === 'scheduled' || body.status === 'live' || body.status === 'ended' || body.status === 'cancelled') {
       ev.status = body.status;
+      ev.endedByAdmin = body.status === 'ended';
     }
-    if (typeof body.title === 'string' && body.title.trim()) ev.title = body.title.trim().slice(0, 140);
-    if (typeof body.priceArs === 'number' && Number.isFinite(body.priceArs) && body.priceArs > 0 && ev.accessMode === 'paid') {
-      ev.priceArs = Math.round(body.priceArs * 100) / 100;
-    }
+
     ev.updatedAt = Date.now();
+    const activeBroadcast = studioBroadcasts.get(id);
+    if (activeBroadcast) {
+      activeBroadcast.title = ev.title;
+      activeBroadcast.streamer = ev.streamer;
+      activeBroadcast.category = ev.category;
+      activeBroadcast.description = ev.description;
+      activeBroadcast.thumbnailUrl = ev.thumbnailUrl;
+      activeBroadcast.accessMode = ev.accessMode;
+    }
     saveEventsNow();
     res.json({ ok: true, event: ev });
   });

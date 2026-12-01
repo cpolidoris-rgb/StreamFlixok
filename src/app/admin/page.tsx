@@ -37,6 +37,8 @@ import {
   DollarSign,
   Ban,
   EyeOff,
+  Pencil,
+  X,
 } from 'lucide-react';
 import {
   collection,
@@ -77,6 +79,7 @@ interface AdminEventItem {
   scheduledAt: string;
   showOnHome: boolean;
   status: 'scheduled' | 'live' | 'ended' | 'cancelled';
+  endedByAdmin?: boolean;
   ephemeralStudio?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -242,6 +245,39 @@ function formatDateTimeArg(ts: number): string {
   }
 }
 
+function toArgDatetimeLocal(tsOrIso?: string | number): string {
+  const date = tsOrIso !== undefined ? new Date(tsOrIso) : new Date(Date.now() + 2 * 3600 * 1000);
+  const safeDate = Number.isNaN(date.getTime()) ? new Date(Date.now() + 2 * 3600 * 1000) : date;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(safeDate);
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    const hh = map.hour === '24' ? '00' : map.hour;
+    return `${map.year}-${map.month}-${map.day}T${hh}:${map.minute}`;
+  } catch {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${safeDate.getFullYear()}-${pad(safeDate.getMonth() + 1)}-${pad(safeDate.getDate())}T${pad(safeDate.getHours())}:${pad(safeDate.getMinutes())}`;
+  }
+}
+
+function parseArgDatetimeLocalToIso(localStr: string): string {
+  const trimmed = localStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) {
+    const d = new Date(`${trimmed}:00-03:00`);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  const fallback = new Date(trimmed);
+  if (!Number.isNaN(fallback.getTime())) return fallback.toISOString();
+  return new Date(Date.now() + 3600 * 1000).toISOString();
+}
+
 async function compressThumbnailFile(file: File): Promise<string> {
   if (!file.type.startsWith('image/')) {
     throw new Error('El archivo debe ser una imagen (JPG, PNG o WebP).');
@@ -347,15 +383,26 @@ export default function AdminPage() {
   const [eventCategory, setEventCategory] = useState('Streaming');
   const [eventAccessMode, setEventAccessMode] = useState<'paid' | 'private_free'>('paid');
   const [eventPriceArs, setEventPriceArs] = useState('3500');
-  const [eventScheduledAt, setEventScheduledAt] = useState(() => {
-    const d = new Date(Date.now() + 2 * 3600 * 1000);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  });
+  const [eventScheduledAt, setEventScheduledAt] = useState(() => toArgDatetimeLocal(Date.now() + 2 * 3600 * 1000));
   const [eventShowOnHome, setEventShowOnHome] = useState(true);
   const [eventThumbnailUrl, setEventThumbnailUrl] = useState('');
   const [eventDescription, setEventDescription] = useState('');
   const [inviteGuestName, setInviteGuestName] = useState('');
+
+  // Modal de edición de evento
+  const [editingEvent, setEditingEvent] = useState<AdminEventItem | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editStreamer, setEditStreamer] = useState('');
+  const [editCategory, setEditCategory] = useState('Streaming');
+  const [editAccessMode, setEditAccessMode] = useState<'paid' | 'private_free'>('paid');
+  const [editPriceArs, setEditPriceArs] = useState('3500');
+  const [editScheduledAt, setEditScheduledAt] = useState('');
+  const [editStatus, setEditStatus] = useState<AdminEventItem['status']>('scheduled');
+  const [editShowOnHome, setEditShowOnHome] = useState(true);
+  const [editThumbnailUrl, setEditThumbnailUrl] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [savingEditEvent, setSavingEditEvent] = useState(false);
+  const [uploadingEditCover, setUploadingEditCover] = useState(false);
 
   const getAdminAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
     if (!user) return {};
@@ -431,6 +478,54 @@ export default function AdminPage() {
     }
   }, [getAdminAuthHeaders]);
 
+  const syncEventToFirestore = useCallback(
+    async (ev: AdminEventItem) => {
+      if (!firestore || !ev?.id || ev.ephemeralStudio || !ev.id.startsWith('evt_')) return;
+      try {
+        const isHidden = !ev.showOnHome || ev.status === 'cancelled' || (ev.status === 'ended' && ev.endedByAdmin);
+        await setDoc(
+          doc(firestore, 'streams', ev.id),
+          {
+            id: ev.id,
+            ownerId: 'master_admin',
+            title: ev.title,
+            streamer: ev.streamer,
+            category: ev.category || 'Streaming',
+            description: ev.description || '',
+            thumbnailUrl: ev.thumbnailUrl || '/studio-streamflix-hero.jpg',
+            accessMode: ev.accessMode,
+            priceArs: ev.accessMode === 'paid' ? Number(ev.priceArs || 0) : 0,
+            scheduledAt: ev.scheduledAt,
+            showOnHome: Boolean(ev.showOnHome),
+            endedByAdmin: Boolean(ev.endedByAdmin),
+            eventStatus: ev.isLiveNow ? 'live' : ev.status,
+            isPrivate: true,
+            isWebRTC: true,
+            broadcastType: 'studio_webrtc',
+            platform: 'WebRTC',
+            isLive: Boolean(ev.isLiveNow),
+            situation: ev.isLiveNow ? 'live' : 'offline',
+            status: isHidden ? 'rejected' : 'published',
+            createdAtMs: ev.createdAt || Date.now(),
+            updatedAtMs: ev.updatedAt || Date.now(),
+          },
+          { merge: true }
+        );
+      } catch {}
+    },
+    [firestore]
+  );
+
+  const deleteEventFromFirestore = useCallback(
+    async (eventId: string) => {
+      if (!firestore || !eventId) return;
+      try {
+        await deleteDoc(doc(firestore, 'streams', eventId));
+      } catch {}
+    },
+    [firestore]
+  );
+
   const fetchAdminEvents = useCallback(async () => {
     if (!isAdmin) return;
     setLoadingEvents(true);
@@ -442,17 +537,23 @@ export default function AdminPage() {
       });
       if (res.ok) {
         const data = await res.json();
+        const evList: AdminEventItem[] = Array.isArray(data?.events) ? data.events : [];
         setMpConfigured(Boolean(data?.mpConfigured));
-        setAdminEvents(Array.isArray(data?.events) ? data.events : []);
+        setAdminEvents(evList);
         setAdminPasses(Array.isArray(data?.passes) ? data.passes : []);
         setAdminOrders(Array.isArray(data?.orders) ? data.orders : []);
+        for (const ev of evList) {
+          if (!ev.ephemeralStudio && ev.id.startsWith('evt_')) {
+            syncEventToFirestore(ev);
+          }
+        }
       }
     } catch {
       // ignore transient errors
     } finally {
       setLoadingEvents(false);
     }
-  }, [isAdmin, getAdminAuthHeaders]);
+  }, [isAdmin, getAdminAuthHeaders, syncEventToFirestore]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -501,7 +602,7 @@ export default function AdminPage() {
   const mergedChannels = useMemo(() => {
     const byId = new Map<string, Stream & { inFirestore?: boolean }>();
     for (const s of firestoreStreams) {
-      if (!s?.id) continue;
+      if (!s?.id || String(s.id).startsWith('evt_')) continue;
       byId.set(s.id, { ...enrichStream(s), inFirestore: true });
     }
     for (const d of DEFAULT_STREAMS) {
@@ -662,7 +763,7 @@ export default function AdminPage() {
     try {
       const authHeaders = await getAdminAuthHeaders();
       const scheduledIso = eventScheduledAt
-        ? new Date(eventScheduledAt).toISOString()
+        ? parseArgDatetimeLocalToIso(eventScheduledAt)
         : new Date(Date.now() + 3600 * 1000).toISOString();
       const res = await fetch('/api/admin/events', {
         method: 'POST',
@@ -690,6 +791,9 @@ export default function AdminPage() {
           description: data?.error || 'Revisa los campos e intenta nuevamente.',
         });
         return;
+      }
+      if (data?.event) {
+        await syncEventToFirestore(data.event);
       }
       toast({
         title: eventAccessMode === 'paid' ? 'Evento Pago creado' : 'Evento Privado creado',
@@ -724,11 +828,101 @@ export default function AdminPage() {
         body: JSON.stringify(patch),
       });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data?.event) {
+          await syncEventToFirestore(data.event);
+        }
         toast({ title: 'Evento actualizado' });
         fetchAdminEvents();
       }
     } catch {
       toast({ variant: 'destructive', title: 'No se pudo actualizar el evento' });
+    }
+  };
+
+  const openEditEvent = (ev: AdminEventItem) => {
+    setEditingEvent(ev);
+    setEditTitle(ev.title || '');
+    setEditStreamer(ev.streamer || '');
+    setEditCategory(ev.category || 'Streaming');
+    setEditAccessMode(ev.accessMode === 'private_free' ? 'private_free' : 'paid');
+    setEditPriceArs(String(ev.priceArs && ev.priceArs > 0 ? ev.priceArs : 3500));
+    setEditScheduledAt(toArgDatetimeLocal(ev.scheduledAt));
+    setEditStatus(ev.status === 'ended' && !ev.endedByAdmin ? 'scheduled' : ev.status);
+    setEditShowOnHome(Boolean(ev.showOnHome));
+    setEditThumbnailUrl(ev.thumbnailUrl || '');
+    setEditDescription(ev.description || '');
+  };
+
+  const handleEditEventCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingEditCover(true);
+    try {
+      const dataUrl = await compressThumbnailFile(file);
+      setEditThumbnailUrl(dataUrl);
+      toast({ title: 'Portada actualizada', description: file.name });
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: 'Error al procesar imagen',
+        description: err?.message || 'Selecciona una imagen válida.',
+      });
+    } finally {
+      setUploadingEditCover(false);
+    }
+  };
+
+  const handleSaveEventEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingEvent) return;
+    if (!editTitle.trim() || !editStreamer.trim()) {
+      toast({ variant: 'destructive', title: 'Completa título y canal/organizador' });
+      return;
+    }
+    setSavingEditEvent(true);
+    try {
+      const authHeaders = await getAdminAuthHeaders();
+      const scheduledIso = parseArgDatetimeLocalToIso(editScheduledAt);
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(editingEvent.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          streamer: editStreamer.trim(),
+          category: editCategory,
+          description: editDescription.trim(),
+          accessMode: editAccessMode,
+          priceArs: editAccessMode === 'paid' ? Number(editPriceArs) : 0,
+          scheduledAt: scheduledIso,
+          status: editStatus,
+          showOnHome: editShowOnHome,
+          thumbnailUrl: editThumbnailUrl.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast({
+          variant: 'destructive',
+          title: 'No se pudo guardar los cambios',
+          description: data?.error || 'Revisa los datos ingresados.',
+        });
+        return;
+      }
+      if (data?.event) {
+        await syncEventToFirestore(data.event);
+      }
+      toast({ title: 'Evento guardado', description: editTitle.trim() });
+      setEditingEvent(null);
+      fetchAdminEvents();
+    } catch {
+      toast({ variant: 'destructive', title: 'Error de red al guardar evento' });
+    } finally {
+      setSavingEditEvent(false);
     }
   };
 
@@ -740,6 +934,7 @@ export default function AdminPage() {
         headers: authHeaders,
       });
       if (res.ok) {
+        await deleteEventFromFirestore(ev.id);
         toast({ title: 'Evento eliminado', description: ev.title });
         fetchAdminEvents();
       }
@@ -2058,9 +2253,13 @@ export default function AdminPage() {
                                       ? 'Finalizado'
                                       : 'Programado'}
                                 </span>
-                                {ev.showOnHome && (
+                                {ev.showOnHome ? (
                                   <span className="text-[10px] px-2 py-0.5 rounded bg-white/10 text-zinc-200">
                                     En Portada
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300">
+                                    Oculto en Portada
                                   </span>
                                 )}
                               </div>
@@ -2108,6 +2307,15 @@ export default function AdminPage() {
                             <Button
                               size="sm"
                               variant="outline"
+                              onClick={() => openEditEvent(ev)}
+                              className="h-8 px-2.5 text-xs border-sky-500/30 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                            >
+                              <Pencil className="w-3.5 h-3.5 mr-1" /> Editar
+                            </Button>
+
+                            <Button
+                              size="sm"
+                              variant="outline"
                               onClick={() => handleUpdateEventPatch(ev, { showOnHome: !ev.showOnHome })}
                               className="h-8 px-2.5 text-xs border-white/10 bg-white/5 hover:bg-white/10"
                             >
@@ -2115,7 +2323,18 @@ export default function AdminPage() {
                               {ev.showOnHome ? 'Ocultar Home' : 'Promocionar'}
                             </Button>
 
-                            {ev.status !== 'ended' && (
+                            {ev.status === 'ended' || ev.status === 'cancelled' ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() =>
+                                  handleUpdateEventPatch(ev, { status: 'scheduled', showOnHome: true })
+                                }
+                                className="h-8 px-2.5 text-xs border-emerald-500/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                              >
+                                Reactivar en Portada
+                              </Button>
+                            ) : (
                               <Button
                                 size="sm"
                                 variant="outline"
@@ -2140,6 +2359,188 @@ export default function AdminPage() {
                     })
                   )}
                 </div>
+
+                {/* Modal de Edición de Evento */}
+                {editingEvent && (
+                  <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+                    <form
+                      onSubmit={handleSaveEventEdit}
+                      className="w-full max-w-2xl rounded-2xl bg-zinc-950 border border-white/15 p-5 sm:p-6 space-y-4 shadow-2xl my-auto"
+                    >
+                      <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+                        <div>
+                          <h3 className="text-base font-bold text-white flex items-center gap-2">
+                            <Pencil className="w-4 h-4 text-sky-400" /> Editar Evento
+                          </h3>
+                          <p className="text-[11px] text-zinc-400">
+                            Corrige fecha y hora (ART), precio, portada, descripción o estado de visibilidad.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setEditingEvent(null)}
+                          className="h-8 w-8 rounded-lg bg-white/5 hover:bg-white/15 flex items-center justify-center text-zinc-300 cursor-pointer"
+                          aria-label="Cerrar"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Título del evento</label>
+                          <Input
+                            required
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                            className="bg-white/5 border-white/10 text-xs"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Canal / Artista / Organizador</label>
+                          <Input
+                            required
+                            value={editStreamer}
+                            onChange={(e) => setEditStreamer(e.target.value)}
+                            className="bg-white/5 border-white/10 text-xs"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Categoría</label>
+                          <select
+                            value={editCategory}
+                            onChange={(e) => setEditCategory(e.target.value)}
+                            className="w-full h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                          >
+                            {STREAM_CATEGORIES.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Modalidad</label>
+                          <select
+                            value={editAccessMode}
+                            onChange={(e) => setEditAccessMode(e.target.value as 'paid' | 'private_free')}
+                            className="w-full h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                          >
+                            <option value="paid">Evento Pago (Mercado Pago)</option>
+                            <option value="private_free">Privado Gratuito (Solo invitación)</option>
+                          </select>
+                        </div>
+
+                        {editAccessMode === 'paid' && (
+                          <div className="space-y-1">
+                            <label className="text-[11px] text-zinc-400">Importe en pesos (ARS)</label>
+                            <div className="relative">
+                              <DollarSign className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                              <Input
+                                type="number"
+                                min="1"
+                                step="1"
+                                required
+                                value={editPriceArs}
+                                onChange={(e) => setEditPriceArs(e.target.value)}
+                                className="pl-8 bg-white/5 border-white/10 text-xs"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Fecha y Hora (Horario Argentina ART)</label>
+                          <input
+                            type="datetime-local"
+                            required
+                            value={editScheduledAt}
+                            onChange={(e) => setEditScheduledAt(e.target.value)}
+                            className="w-full h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-zinc-400">Estado del evento</label>
+                          <select
+                            value={editStatus}
+                            onChange={(e) => setEditStatus(e.target.value as AdminEventItem['status'])}
+                            className="w-full h-10 rounded-md bg-zinc-900 border border-white/10 px-3 text-xs text-white"
+                          >
+                            <option value="scheduled">Programado (visible para comprar entrada)</option>
+                            <option value="live">En Vivo Ahora</option>
+                            <option value="ended">Finalizado (oculto en portada)</option>
+                            <option value="cancelled">Cancelado</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center pt-1">
+                        <div className="flex items-center gap-3">
+                          <div className="w-24 aspect-video rounded-lg overflow-hidden bg-zinc-900 border border-white/10 shrink-0 flex items-center justify-center">
+                            {editThumbnailUrl ? (
+                              <img src={editThumbnailUrl} alt="Portada" className="w-full h-full object-cover" />
+                            ) : (
+                              <ImageIcon className="w-5 h-5 text-zinc-600" />
+                            )}
+                          </div>
+                          <div className="space-y-1.5 flex-1">
+                            <label className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-medium text-white cursor-pointer">
+                              {uploadingEditCover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-[#e50914]" />}
+                              <span>{uploadingEditCover ? 'Procesando...' : 'Cambiar portada'}</span>
+                              <input type="file" accept="image/*" onChange={handleEditEventCoverUpload} className="hidden" />
+                            </label>
+                            <Input
+                              placeholder="O pega URL de portada"
+                              value={editThumbnailUrl.startsWith('data:') ? '' : editThumbnailUrl}
+                              onChange={(e) => setEditThumbnailUrl(e.target.value)}
+                              className="bg-white/5 border-white/10 text-xs h-8"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <textarea
+                            rows={2}
+                            placeholder="Descripción del evento..."
+                            value={editDescription}
+                            onChange={(e) => setEditDescription(e.target.value)}
+                            className="w-full rounded-md bg-white/5 border border-white/10 px-3 py-2 text-xs text-white placeholder:text-zinc-500"
+                          />
+                          <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={editShowOnHome}
+                              onChange={(e) => setEditShowOnHome(e.target.checked)}
+                              className="rounded border-white/20"
+                            />
+                            Mostrar en Portada Principal y Carrusel
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-2 border-t border-white/10">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => setEditingEvent(null)}
+                          className="h-9 px-4 text-xs border-white/15 bg-white/5 hover:bg-white/10"
+                        >
+                          Cancelar
+                        </Button>
+                        <Button
+                          type="submit"
+                          disabled={savingEditEvent || uploadingEditCover}
+                          className="h-9 px-5 text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white"
+                        >
+                          {savingEditEvent ? 'Guardando...' : 'Guardar Cambios'}
+                        </Button>
+                      </div>
+                    </form>
+                  </div>
+                )}
 
                 {/* Códigos Emitidos + Ventas Mercado Pago */}
                 <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
