@@ -4,8 +4,6 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Play,
   Info,
-  MapPin,
-  Users,
   ChevronLeft,
   ChevronRight,
   CalendarDays,
@@ -14,8 +12,6 @@ import {
   Clock,
 } from 'lucide-react';
 import Link from 'next/link';
-import messiHeroImg from '@/assets/images/messi_monumental_farewell_1790334322599.jpg';
-import studioHeroImg from '@/assets/images/studio_streamflix_hero_1795604925374.jpg';
 import type { Stream } from '@/lib/data';
 import {
   getRealtimeViewerCount,
@@ -61,20 +57,6 @@ interface HeroSlide {
 }
 
 const FALLBACK_IMAGE = '/logostream.svg';
-const OLGA_HERO_BG = '/assets/aistudio/fondo-olga_b854fbe3.webp';
-const LUZU_HERO_BG = '/assets/aistudio/proyecto-luzu-tv_34b33902.jpg';
-
-function isOlgaChannel(stream: Stream): boolean {
-  const id = (stream.id || '').toLowerCase();
-  const name = (stream.streamer || '').toLowerCase();
-  return id === 'olga_live' || id === 'olga-envivo' || id === 'olga' || name.includes('olga');
-}
-
-function isLuzuChannel(stream: Stream): boolean {
-  const id = (stream.id || '').toLowerCase();
-  const name = (stream.streamer || '').toLowerCase();
-  return id === 'luzu_live' || id === 'luzu-tv' || id === 'luzu' || name.includes('luzu');
-}
 
 function formatHeroEventDate(raw?: string): string {
   if (!raw) return '';
@@ -225,70 +207,7 @@ export default function HeroBanner({
       imagePosition: 'object-center',
     };
 
-    const eventSlide: HeroSlide = {
-      id: 'hero-messi-despedida',
-      kind: 'event',
-      fullBleed: true,
-      eyebrowLabel: 'Evento Especial',
-      category: 'Estadio Mâs Monumental',
-      metaRight: 'Transmisión en directo',
-      title: 'Messi: La Despedida de la Selección',
-      titleLabel: 'Messi: La Despedida de la Selección',
-      description:
-        'El último partido del capitán albiceleste ante más de 85.000 hinchas en Buenos Aires. Cobertura en directo desde la previa hasta el homenaje final.',
-      href: '/stream/tyc-sports',
-      imageUrl: messiHeroImg,
-      imagePosition: 'object-[center_20%]',
-    };
-
-    const luzuStream = streams.find(isLuzuChannel);
-    const olgaStream = streams.find(isOlgaChannel);
-    const luzuViewers = luzuStream ? getRealtimeViewerCount(luzuStream) : 94200;
-    const olgaViewers = olgaStream ? getRealtimeViewerCount(olgaStream) : 88700;
-
-    const luzuSlide: HeroSlide = {
-      id: luzuStream?.id || 'luzu_live',
-      kind: 'channel',
-      fullBleed: true,
-      eyebrowLabel: 'En Vivo Ahora',
-      category: 'Streaming',
-      metaRight: luzuViewers > 0 ? `${formatViewerCount(luzuViewers)} viendo` : 'Señal abierta',
-      title: (
-        <>
-          LUZU en <span className="text-[#e50914]">vivo</span>
-        </>
-      ),
-      titleLabel: 'LUZU en vivo',
-      description:
-        luzuStream?.description ||
-        'Nadie Dice Nada - Señal oficial en tiempo real de LUZU por StreamFLIX sin cortes.',
-      href: `/stream/${luzuStream?.id || 'luzu_live'}`,
-      imageUrl: LUZU_HERO_BG,
-      imagePosition: 'object-[center_30%]',
-    };
-
-    const olgaSlide: HeroSlide = {
-      id: olgaStream?.id || 'olga_live',
-      kind: 'channel',
-      fullBleed: true,
-      eyebrowLabel: 'En Vivo Ahora',
-      category: 'Streaming',
-      metaRight: olgaViewers > 0 ? `${formatViewerCount(olgaViewers)} viendo` : 'Señal abierta',
-      title: (
-        <>
-          OLGA en <span className="text-[#e50914]">vivo</span>
-        </>
-      ),
-      titleLabel: 'OLGA en vivo',
-      description:
-        olgaStream?.description ||
-        'Soñé Que Volaba - Señal oficial en tiempo real de OLGA por StreamFLIX sin cortes.',
-      href: `/stream/${olgaStream?.id || 'olga_live'}`,
-      imageUrl: OLGA_HERO_BG,
-      imagePosition: 'object-center',
-    };
-
-    return [...promotedSlides, studioSlide, eventSlide, luzuSlide, olgaSlide];
+    return [...promotedSlides, studioSlide];
   }, [streams, promotedEvents]);
 
   const totalSlides = slides.length;
@@ -528,68 +447,6 @@ export default function HeroBanner({
                   <Radio className="w-4 h-4 text-[#e50914]" />
                   <span>Transmitir en Estudio</span>
                 </Link>
-              ) : currentSlide.kind === 'event' ? (
-                <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
-                  <DialogTrigger asChild>
-                    <button
-                      type="button"
-                      className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md border border-white/15 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Info className="w-4 h-4" />
-                      <span>Detalles del evento</span>
-                    </button>
-                  </DialogTrigger>
-                  <DialogContent className="bg-zinc-950 border-white/15 text-white max-w-lg">
-                    <DialogHeader>
-                      <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                        Cobertura StreamFLIX
-                      </p>
-                      <DialogTitle className="text-2xl font-bold text-white tracking-tight">
-                        La Gran Despedida de Lionel Messi
-                      </DialogTitle>
-                      <DialogDescription className="text-zinc-400 text-sm">
-                        Tributo oficial al capitán de la Selección Argentina en el Estadio Monumental.
-                      </DialogDescription>
-                    </DialogHeader>
-
-                    <div className="space-y-4 py-2 text-sm">
-                      <div className="grid grid-cols-2 gap-3">
-                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
-                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
-                            <MapPin className="h-3.5 w-3.5 text-[#e50914]" /> Estadio
-                          </span>
-                          <p className="font-semibold text-white">Mâs Monumental</p>
-                          <p className="text-xs text-zinc-400">Buenos Aires, Argentina</p>
-                        </div>
-
-                        <div className="p-3.5 rounded-lg bg-white/5 border border-white/10 space-y-1">
-                          <span className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
-                            <Users className="h-3.5 w-3.5 text-[#e50914]" /> Capacidad
-                          </span>
-                          <p className="font-semibold text-white tabular-nums">+85.000 hinchas</p>
-                          <p className="text-xs text-zinc-400">Entradas agotadas</p>
-                        </div>
-                      </div>
-
-                      <div className="p-4 rounded-lg bg-zinc-900 border border-white/10 text-xs space-y-2">
-                        <p className="font-semibold text-white">Agenda de la transmisión:</p>
-                        <ul className="list-disc list-inside space-y-1 text-zinc-300">
-                          <li>Previa en directo desde el campo de juego y vestuarios.</li>
-                          <li>Show musical y recorrido por los momentos históricos con la Selección.</li>
-                          <li>Homenaje oficial y vuelta olímpica con la Copa del Mundo.</li>
-                          <li>Partido despedida con leyendas del fútbol argentino y mundial.</li>
-                        </ul>
-                      </div>
-
-                      <Link
-                        href="/stream/tyc-sports"
-                        className="block w-full text-center bg-[#e50914] hover:bg-[#c80812] text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
-                      >
-                        Ir a la señal en vivo
-                      </Link>
-                    </div>
-                  </DialogContent>
-                </Dialog>
               ) : (
                 <Link
                   href="/schedule"

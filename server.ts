@@ -925,6 +925,7 @@ loadEventsFromDisk();
 
 const FIRESTORE_PROJECT_ID = 'streamflix-backup2-62066-60e39';
 let lastFirestoreHydrateAt = 0;
+let firestoreHydratePromise: Promise<void> | null = null;
 
 function decodeFirestoreField(field: any): any {
   if (!field || typeof field !== 'object') return undefined;
@@ -973,28 +974,39 @@ function liveEventFromFirestoreDoc(docObj: any): LiveEventItem | null {
 }
 
 async function hydrateEventsFromFirestore(force = false): Promise<void> {
+  if (firestoreHydratePromise) return firestoreHydratePromise;
   const now = Date.now();
   if (!force && now - lastFirestoreHydrateAt < 12000) return;
-  lastFirestoreHydrateAt = now;
-  try {
-    const res = await fetch(
-      `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/streams?pageSize=200`,
-      { signal: AbortSignal.timeout(4500) }
-    );
-    if (!res.ok) return;
-    const json = (await res.json()) as any;
-    const docs = Array.isArray(json?.documents) ? json.documents : [];
-    let changed = false;
-    for (const d of docs) {
-      const parsed = liveEventFromFirestoreDoc(d);
-      if (!parsed) continue;
-      if (!eventsMap.has(parsed.id)) {
-        eventsMap.set(parsed.id, parsed);
-        changed = true;
+
+  firestoreHydratePromise = (async () => {
+    try {
+      const res = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/streams?pageSize=200`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (!res.ok) return;
+      const json = (await res.json()) as any;
+      const docs = Array.isArray(json?.documents) ? json.documents : [];
+      let changed = false;
+      for (const d of docs) {
+        const parsed = liveEventFromFirestoreDoc(d);
+        if (!parsed) continue;
+        const existing = eventsMap.get(parsed.id);
+        if (!existing || parsed.updatedAt > existing.updatedAt) {
+          eventsMap.set(parsed.id, parsed);
+          changed = true;
+        }
       }
+      lastFirestoreHydrateAt = Date.now();
+      if (changed) scheduleEventsSave();
+    } catch {
+      // ignore transient network errors
+    } finally {
+      firestoreHydratePromise = null;
     }
-    if (changed) scheduleEventsSave();
-  } catch {}
+  })();
+
+  return firestoreHydratePromise;
 }
 
 async function hydrateSingleEventFromFirestore(eventId: string): Promise<LiveEventItem | undefined> {
